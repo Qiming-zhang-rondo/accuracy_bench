@@ -38,6 +38,8 @@ class CapturedToken:
     value: Optional[float] = None
     probability: Optional[float] = None
     token_str: str = ""
+    # Native prompt_logprobs can append the observed token outside Top-K.
+    display_only: bool = False
 
 
 @dataclass
@@ -95,19 +97,17 @@ def _as_input_ids(value: Any) -> torch.Tensor:
         value = _first(value, _ID_KEYS)
     if value is None:
         raise ValueError("captured logits JSON missing input_ids")
-    ids = torch.as_tensor(value, dtype=torch.long)
+    ids = torch.as_tensor(value)
+    if ids.dtype != torch.long or (ids < 0).any():
+        raise ValueError("captured input_ids must be non-negative integer token IDs")
     if ids.ndim == 1:
         ids = ids.unsqueeze(0)
-    if ids.ndim != 2 or ids.shape[1] == 0:
-        raise ValueError("captured input_ids must have shape [B,S]")
+    if ids.ndim != 2 or ids.shape[0] != 1 or ids.shape[1] == 0:
+        raise ValueError("captured replay input_ids must have shape [1,S]")
     return ids.cpu()
 
 
-def _request_prompt_input_ids(path: str) -> torch.Tensor:
-    with open(path, encoding="utf-8") as handle:
-        request = json.load(handle)
-    if not isinstance(request, dict):
-        raise ValueError("paired vLLM request JSON must be an object")
+def _request_prompt_input_ids(request: Dict[str, Any]) -> torch.Tensor:
     prompt = request.get("prompt")
     if (
         isinstance(prompt, list)
@@ -127,13 +127,17 @@ def _request_prompt_input_ids(path: str) -> torch.Tensor:
 
 
 def _vllm_prompt_input_ids(
-    payload: Dict[str, Any], request_path: Optional[str] = None,
+    payload: Dict[str, Any], request: Optional[Dict[str, Any]] = None,
 ) -> torch.Tensor:
     value = _first(payload, _ID_KEYS)
     if value is not None:
-        return _as_input_ids(value)
-    if request_path:
-        return _request_prompt_input_ids(request_path)
+        ids = _as_input_ids(value)
+        if request and isinstance(request.get("prompt"), list):
+            if not torch.equal(ids, _request_prompt_input_ids(request)):
+                raise ValueError("paired request token IDs differ from response prompt_token_ids")
+        return ids
+    if request is not None:
+        return _request_prompt_input_ids(request)
     raise ValueError(
         "vLLM prompt_logprobs response missing prompt_token_ids; "
         "prompt_logprobs[0] is null, so the first prompt token cannot be "
@@ -146,41 +150,58 @@ def _vllm_prompt_input_ids(
 def _records_payload(records: Any):
     if not isinstance(records, list) or not records:
         return None
-    positions: List[int] = []
+    positions: List[Any] = []
     logits: List[Any] = []
     topk: List[Any] = []
     ids = None
-    for index, record in enumerate(records):
+    for record in records:
         if not isinstance(record, dict):
-            continue
+            raise ValueError("captured records must contain one object per position")
         if ids is None:
             ids = _first(record, _ID_KEYS)
-        position = _first(record, _POSITION_KEYS)
-        positions.append(int(index if position is None else position))
+        positions.append(_first(record, _POSITION_KEYS))
         logits.append(_first(record, _LOGITS_KEYS))
         topk.append(_first(record, _TOPK_KEYS))
     if not positions or all(value is None for value in logits + topk):
         return None
-    return ids, positions, logits, topk
+    return ids, None if all(p is None for p in positions) else positions, logits, topk
 
 
-def _normalize_positions(raw: Any, count: int) -> List[int]:
+def _normalize_positions(raw: Any, seq_len: int) -> List[int]:
+    """Absolute indices into the original prompt, independent of saved row count."""
     if raw is None:
-        return list(range(count))
-    if isinstance(raw, int):
-        return [int(raw)]
-    positions = [int(x) for x in raw]
-    if len(positions) != count:
-        raise ValueError(
-            f"captured positions count ({len(positions)}) != logits rows ({count})"
-        )
+        return list(range(seq_len))
+    values = raw if isinstance(raw, list) else [raw]
+    if len(values) == 1 and isinstance(values[0], list):
+        values = values[0]
+    if not values or any(type(p) is not int and not (isinstance(p, str) and p.isdecimal())
+                         for p in values):
+        raise ValueError("captured positions must be non-empty integer indices")
+    positions = [int(p) for p in values]
+    if min(positions) < 0 or max(positions) >= seq_len:
+        raise ValueError(f"captured position outside input sequence of length {seq_len}")
+    if len(set(positions)) != len(positions):
+        raise ValueError("captured positions must not contain duplicates")
     return positions
+
+
+def _select_dense_rows(count, positions, seq_len):
+    """Distinguish a complete sequence from one preselected row per position."""
+    if count == len(positions):
+        if count == seq_len and any(p != i for i, p in enumerate(positions)):
+            raise ValueError("ambiguous full sequence permutation; use explicit per-position records")
+        return False
+    if count == seq_len:
+        return True
+    raise ValueError(f"captured rows ({count}) must match positions ({len(positions)}) "
+                     f"or the full input sequence ({seq_len}); provide explicit positions for cropped rows")
 
 
 def _normalize_full_logits(raw: Any, positions: List[int], input_ids: torch.Tensor):
     if raw is None:
         return None
-    if isinstance(raw, dict):
+    keyed = isinstance(raw, dict)
+    if keyed:
         # Some collectors serialize rows as {"position": [vocab logits]}.
         # Preserve the requested position order instead of relying on JSON
         # object insertion order.
@@ -196,16 +217,10 @@ def _normalize_full_logits(raw: Any, positions: List[int], input_ids: torch.Tens
         if logits.shape[0] != 1:
             raise ValueError("captured full logits currently support batch size 1")
         logits = logits[0]
-    if logits.ndim != 2:
+    if logits.ndim != 2 or logits.shape[1] == 0:
         raise ValueError("captured full logits must have shape [N,V] or [1,N,V]")
-    if logits.shape[0] == input_ids.shape[1] and positions:
-        if min(positions) < 0 or max(positions) >= logits.shape[0]:
-            raise ValueError("captured position is outside the logits sequence")
+    if not keyed and _select_dense_rows(logits.shape[0], positions, input_ids.shape[1]):
         logits = logits[positions]
-    elif logits.shape[0] != len(positions):
-        raise ValueError(
-            f"captured logits rows ({logits.shape[0]}) != positions ({len(positions)})"
-        )
     return logits.cpu()
 
 
@@ -238,7 +253,7 @@ def _token_from_item(item: Any) -> Optional[CapturedToken]:
     return None
 
 
-def _normalize_topk(raw: Any) -> Optional[List[List[CapturedToken]]]:
+def _normalize_topk(raw: Any, native=False) -> Optional[List[List[CapturedToken]]]:
     if raw is None:
         return None
     # ``top_k`` is also a generation-config integer; it is not a row of
@@ -258,20 +273,50 @@ def _normalize_topk(raw: Any) -> Optional[List[List[CapturedToken]]]:
                     items.append(value)
                 else:
                     items.append((int(key), value))
-            # Native vLLM prompt_logprobs inserts the observed prompt token as
-            # well as the requested Top-N candidates.  The observed token is
-            # not necessarily rank 1, so JSON insertion order must not be used
-            # as Top-1.  Rank-sorted order makes Top-1/margin comparisons valid.
-            items.sort(key=lambda item: (
-                int(item.get("rank"))
-                if isinstance(item, dict) and item.get("rank") is not None
-                else 2 ** 31
-            ))
         else:
             items = row if isinstance(row, list) else [row]
-        tokens = [token for token in (_token_from_item(x) for x in items) if token]
+        # Never take the observed request token's insertion order as rank.
+        pairs = []
+        for item in items:
+            token = _token_from_item(item)
+            if token is not None:
+                rank = item.get("rank") if isinstance(item, dict) else None
+                pairs.append((int(rank) if rank is not None else None, token))
+        if any(rank is not None for rank, _ in pairs):
+            pairs.sort(key=lambda pair: pair[0] if pair[0] is not None else 2 ** 31)
+            # Only the contiguous rank prefix can participate in comparisons.
+            gap = False
+            for i, (rank, token) in enumerate(pairs, start=1):
+                gap |= rank != i
+                token.display_only = gap
+        elif native and pairs:
+            if any(token.value is None for _, token in pairs):
+                raise ValueError("vLLM prompt_logprobs needs ranks or logprobs")
+            pairs.sort(key=lambda pair: pair[1].value, reverse=True)
+        tokens = [token for _, token in pairs]
         out.append(tokens)
     return out
+
+
+def _native_top_k(topk, positions, input_ids, requested):
+    """Determine a common measured K, never treating the extra target as K+1."""
+    if type(requested) is int and requested > 0:
+        k = requested
+    else:
+        # Without the request, a last-ranked observed token might be extra.
+        # A non-target at rank k proves at least k candidates were requested.
+        ids = input_ids[0].tolist()
+        k = max((i for p, row in zip(positions, topk)
+                 for i, token in enumerate(row, 1)
+                 if not token.display_only and token.token_id != ids[p + 1]), default=1)
+    for row in topk:
+        depth = sum(not t.display_only for t in row)
+        if depth:
+            k = min(k, depth)
+    for row in topk:
+        for token in row[k:]:
+            token.display_only = True
+    return k
 
 
 def load_captured_logits(
@@ -285,7 +330,8 @@ def load_captured_logits(
         == "vllm_text_completion_prompt_logprobs"
     )
     paired_request_path = None
-    if native_prompt_logprobs and _first(payload, _ID_KEYS) is None:
+    paired_request = None
+    if native_prompt_logprobs and (request_path or _first(payload, _ID_KEYS) is None):
         paired_request_path = request_path
         if paired_request_path is None:
             candidate = os.path.join(os.path.dirname(os.path.abspath(path)),
@@ -294,51 +340,63 @@ def load_captured_logits(
                 paired_request_path = candidate
         if paired_request_path is not None:
             paired_request_path = os.path.abspath(paired_request_path)
+            with open(paired_request_path, encoding="utf-8") as handle:
+                paired_request = json.load(handle)
+            if not isinstance(paired_request, dict):
+                raise ValueError("paired vLLM request JSON must be an object")
     record_data = _records_payload(payload.get("records"))
 
     if record_data is not None:
-        record_ids, positions, record_logits, record_topk = record_data
+        record_ids, positions_raw, record_logits, record_topk = record_data
         input_ids = _as_input_ids(
             _first(payload, _ID_KEYS) if _first(payload, _ID_KEYS) is not None else record_ids
         )
         logits_raw = record_logits
-        topk_raw = record_topk
+        topk_raw = None if all(item is None for item in record_topk) else record_topk
     else:
         input_ids = (
-            _vllm_prompt_input_ids(payload, paired_request_path)
+            _vllm_prompt_input_ids(payload, paired_request)
             if native_prompt_logprobs
             else _as_input_ids(_first(payload, _ID_KEYS))
         )
         logits_raw = _first(payload, _LOGITS_KEYS)
         topk_raw = _first(payload, _TOPK_KEYS)
         positions_raw = _first(payload, _POSITION_KEYS)
-        count = len(logits_raw) if isinstance(logits_raw, list) else 0
-        if positions_raw is None and isinstance(topk_raw, list):
-            count = len(topk_raw)
-        positions = _normalize_positions(positions_raw, count or input_ids.shape[1])
+        if positions_raw is None and isinstance(logits_raw, dict):
+            positions_raw = list(logits_raw)
+
+    seq_len = input_ids.shape[1]
+    positions = _normalize_positions(positions_raw, seq_len)
 
     # Record-style logits are already one row per position.  For ordinary
     # [B,S,V] captures, _normalize_full_logits selects the recorded positions.
     if record_data is not None:
+        if len(logits_raw) != len(positions):
+            raise ValueError("cropped records must explicitly identify each position")
         if all(item is None for item in logits_raw):
             logits = None
         else:
+            if any(item is None for item in logits_raw):
+                raise ValueError("record logits must be present for every position")
             logits = torch.as_tensor(logits_raw, dtype=torch.float32)
-            if logits.ndim == 3 and logits.shape[0] == 1:
-                logits = logits[0]
-            if logits.ndim != 2:
+            if logits.ndim == 3 and logits.shape[1] == 1:
+                logits = logits[:, 0]
+            if logits.ndim != 2 or logits.shape[1] == 0:
                 raise ValueError("record logits must be one vector per position")
             logits = logits.cpu()
     else:
         logits = _normalize_full_logits(logits_raw, positions, input_ids)
 
-    topk = _normalize_topk(topk_raw)
+    topk = _normalize_topk(topk_raw, native=native_prompt_logprobs)
+    if topk is not None and record_data is None and not native_prompt_logprobs:
+        if _select_dense_rows(len(topk), positions, seq_len):
+            topk = [topk[p] for p in positions]
     if native_prompt_logprobs:
         if logits is not None:
             raise ValueError(
                 "native vLLM prompt_logprobs response unexpectedly contains full logits"
             )
-        if len(positions) != int(input_ids.shape[1]):
+        if positions != list(range(seq_len)) or len(topk or []) != seq_len:
             raise ValueError(
                 "vLLM prompt_logprobs rows must match prompt_token_ids length"
             )
@@ -368,29 +426,20 @@ def load_captured_logits(
         if key in payload
     }
     if native_prompt_logprobs:
-        paired_request = {}
-        if paired_request_path:
-            try:
-                with open(paired_request_path, encoding="utf-8") as handle:
-                    candidate_request = json.load(handle)
-                if isinstance(candidate_request, dict):
-                    paired_request = candidate_request
-            except (OSError, ValueError, TypeError):
-                paired_request = {}
         metadata.update({
             "capture_format": "vllm_text_completion_prompt_logprobs",
             "response_id": payload.get("id"),
             "response_text": payload.get("text"),
             "finish_reason": payload.get("finish_reason"),
             "input_ids_source": (
-                "paired_request_prompt_ids"
-                if paired_request_path else "response_prompt_token_ids"
+                "response_prompt_token_ids"
+                if _first(payload, _ID_KEYS) is not None else "paired_request_prompt_ids"
             ),
             "paired_request_json": paired_request_path,
         })
-        prompt_logprobs_k = paired_request.get("prompt_logprobs")
-        if isinstance(prompt_logprobs_k, int) and not isinstance(prompt_logprobs_k, bool):
-            metadata["prompt_logprobs_top_k"] = max(1, prompt_logprobs_k)
+        metadata["prompt_logprobs_top_k"] = _native_top_k(
+            topk, positions, input_ids, (paired_request or {}).get("prompt_logprobs"),
+        )
     attention_mask = _first(payload, _MASK_KEYS)
     if attention_mask is not None:
         attention_mask = torch.as_tensor(attention_mask, dtype=torch.long)

@@ -556,6 +556,7 @@ class TestCollectFullLogits:
         cmp.verbose = False
         cmp.collect_full_logits = True
         cmp.logits_max_positions = max_positions
+        cmp.logits_top_k = 10  # Match the default normally set in __init__.
         cmp.ref_model_path = "/fake/ref"
         cmp.quant_model_path = "/fake/quant"
         cmp._ref_is_quant = False

@@ -84,6 +84,8 @@ def main():
                         help="[boundary] 首批检测到 bad case 后提前停止")
     parser.add_argument("--print_full_output", action="store_true",
                         help="[boundary/inference] 在终端打印每次生成的完整文本")
+    parser.add_argument("--sampling_trace_steps", type=int, default=0,
+                        help="[boundary 必现] 跟踪每次生成前 N 步的采样分数，0 关闭，最多 256")
     parser.add_argument("--expert_chunk_size", type=int, default=None,
                         help="[boundary] resident expert 临时反量化分块，默认 8")
     parser.add_argument(
@@ -110,6 +112,12 @@ def main():
 
     if args.boundary and args.mode == "inference":
         args.mode = "boundary"
+    if not 0 <= args.sampling_trace_steps <= 256:
+        parser.error("--sampling_trace_steps 应在 0 到 256 之间")
+    if args.sampling_trace_steps and (
+        args.mode != "boundary" or args.boundary_issue_mode != "reproducible"
+    ):
+        parser.error("--sampling_trace_steps 仅用于 Boundary 必现生成")
 
     if args.mode == "boundary":
         if args.request_json_stdin:

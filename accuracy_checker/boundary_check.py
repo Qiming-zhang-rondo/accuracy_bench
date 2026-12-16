@@ -296,6 +296,7 @@ def _run_transformers_on_path(
     deepseek_v4_key_block: Optional[int] = None,
     chat_template_mode: str = "auto",
     print_full_output: bool = False,
+    sampling_trace_steps: int = 0,
 ) -> List[Dict[str, Any]]:
     """在给定 model_path 上跑原生 Transformers generate, 复用 hf_inference_check 加载链。
 
@@ -347,6 +348,7 @@ def _run_transformers_on_path(
             chat_template_mode=chat_template_mode,
             generation_config=framework_gen_config,
             print_full_output=print_full_output,
+            sampling_trace_steps=sampling_trace_steps,
         )
     finally:
         try:
@@ -388,9 +390,12 @@ def _summarize_transformers_runs(
             "thinking": output.get("thinking", ""),
             "thinking_truncated": output.get("thinking_truncated", False),
             "input_tokens": output.get("input_tokens"),
+            **({"input_evidence": output["input_evidence"]} if "input_evidence" in output else {}),
+            **({"generation_config": output["generation_config"]} if "generation_config" in output else {}),
             "output_tokens": output.get("output_tokens"),
             "batch_time": output.get("batch_time", output.get("time")),
             "detect": detected,
+            **({"sampling_trace": output["sampling_trace"]} if "sampling_trace" in output else {}),
         })
 
     completed = len(runs)
@@ -428,15 +433,20 @@ def _check_tokenizer_consistency(
         if not os.path.isdir(quant_model_path):
             return True, (f"quant 路径非目录/不存在 ({quant_model_path}), "
                          "跳过 tokenizer 一致性检查")
-        qt = AutoTokenizer.from_pretrained(
-            quant_model_path, trust_remote_code=True, local_files_only=True)
+        from .model_loader import _read_raw_model_config
+        from .text_adapters import text_adapter
+        def load_local(path):
+            if text_adapter(_read_raw_model_config(path)):
+                from .adapter_tokenizer import load_text_tokenizer
+                return load_text_tokenizer(path)
+            return AutoTokenizer.from_pretrained(path, trust_remote_code=True, local_files_only=True)
+        qt = load_local(quant_model_path)
         if ref_model_path is None:
             return True, "无 ref, 跳过 tokenizer 一致性检查"
         if not os.path.isdir(ref_model_path):
             return True, (f"ref 路径非目录/不存在 ({ref_model_path}), "
                          "跳过 tokenizer 一致性检查")
-        rt = AutoTokenizer.from_pretrained(
-            ref_model_path, trust_remote_code=True, local_files_only=True)
+        rt = load_local(ref_model_path)
         if qt.vocab_size != rt.vocab_size:
             return False, (f"vocab_size 不一致: quant={qt.vocab_size} "
                            f"ref={rt.vocab_size}")
@@ -521,6 +531,7 @@ def run_boundary(
     boundary_logits_cos_threshold: float = 0.99,
     boundary_logits_kl_threshold: float = 0.05,
     boundary_logits_margin_threshold: float = 0.05,
+    sampling_trace_steps: int = 0,
 ) -> BoundaryResult:
     """定界主入口 — 区分 WEIGHT / INFERENCE_FRAMEWORK / BOTH / INCONCLUSIVE / INVALID_RUN。
 
@@ -559,8 +570,19 @@ def run_boundary(
             framework_name, framework_gen_config, framework_bad_reproduced,
         )
 
+    from .sampling_trace import validate_trace_steps
+    try:
+        validate_trace_steps(sampling_trace_steps)
+    except ValueError as exc:
+        return _invalid(str(exc), framework_name, framework_gen_config,
+                        framework_bad_reproduced)
     captured = None
     if boundary_issue_mode == "intermittent":
+        if sampling_trace_steps:
+            return _invalid(
+                "intermittent replay 不执行采样，无法启用 sampling_trace_steps",
+                framework_name, framework_gen_config, framework_bad_reproduced,
+            )
         if not captured_logits_json:
             return _invalid(
                 "intermittent mode requires --captured_logits_json",
@@ -653,6 +675,7 @@ def run_boundary(
         ),
         "chat_template_mode": chat_template_mode,
         "boundary_issue_mode": boundary_issue_mode,
+        **({"sampling_trace_steps": sampling_trace_steps} if sampling_trace_steps else {}),
         "captured_logits_json": captured_logits_json,
         "captured_request_json": captured_request_json,
         "resident_experts": os.getenv("ACC_BOUNDARY_RESIDENT_EXPERTS", "1") != "0",
@@ -668,9 +691,25 @@ def run_boundary(
         "messages_preview": (messages[-1].get("content", "")[:120]
                              if messages else ""),
     }
+    from .model_loader import _read_raw_model_config
+    from .text_adapters import text_adapter, NAMES
+    adapter = text_adapter(_read_raw_model_config(quant_model_path)) if quant_model_path else None
+    if adapter:
+        evidence["resident_experts"] = False
+        evidence["generation_config"]["use_cache"] = False
+        evidence["text_adapter"] = adapter
+        limitations.append(f"{NAMES[adapter]} 使用独立文本主干，按需读取专家并重算完整前缀。"
+                           "未模拟部署侧激活量化、KV 缓存量化、多模态或投机解码。")
+    if quant_model_path and _read_raw_model_config(quant_model_path).get("model_type") == "iquest_q1":
+        evidence["resident_experts"] = False
+        evidence["generation_config"]["use_cache"] = captured is None
+        limitations.append("IQuest-Q1 使用反量化权重；若部署端启用 A8、C8 或 MTP，"
+                           "对应特性也可能导致与主模型参考路径的差异。")
 
     if captured is not None:
+        from .model_evidence import input_evidence
         evidence["captured_logits"] = {
+            "input_evidence": input_evidence(captured.input_ids, "captured_input_ids"),
             "source": captured.source_path,
             "input_token_count": int(captured.input_ids.shape[1]),
             "input_ids_shape": list(captured.input_ids.shape),
@@ -744,7 +783,7 @@ def run_boundary(
         num_runs, concurrency, stop_on_first_badcase, expert_chunk_size,
         prefill_parallel, glm_attn_query_block, glm_attn_selected_block,
         deepseek_v4_query_block, deepseek_v4_key_block,
-        chat_template_mode, print_full_output)
+        chat_template_mode, print_full_output, sampling_trace_steps)
     if invalid_result is not None:
         return invalid_result
 
@@ -755,7 +794,7 @@ def run_boundary(
         num_runs, concurrency, stop_on_first_badcase, expert_chunk_size,
         prefill_parallel, glm_attn_query_block, glm_attn_selected_block,
         deepseek_v4_query_block, deepseek_v4_key_block,
-        chat_template_mode, print_full_output)
+        chat_template_mode, print_full_output, sampling_trace_steps)
 
     # ---- 分类 ----
     result_kind = classify_boundary(fw_reproduced, tq_reproduced, ref_reproduced)
@@ -891,6 +930,11 @@ def _run_transformers_replay_on_path(
 
 def _captured_display_tokenizer(model_path: str):
     try:
+        from .model_loader import _read_raw_model_config
+        from .text_adapters import text_adapter
+        if text_adapter(_read_raw_model_config(model_path)):
+            from .adapter_tokenizer import load_text_tokenizer
+            return load_text_tokenizer(model_path)
         from transformers import AutoTokenizer
         return AutoTokenizer.from_pretrained(
             model_path, trust_remote_code=True, local_files_only=True
@@ -1163,7 +1207,8 @@ def _boundary_run_quant(run_quant: bool, quant_model_path: str, devices: str,
                        deepseek_v4_query_block: Optional[int] = None,
                        deepseek_v4_key_block: Optional[int] = None,
                        chat_template_mode: str = "auto",
-                       print_full_output: bool = False) -> Tuple[Optional[BoundaryResult], Optional[bool]]:
+                       print_full_output: bool = False,
+                       sampling_trace_steps: int = 0) -> Tuple[Optional[BoundaryResult], Optional[bool]]:
     """transformers(quant) 路径运行; 成功时返回 (None, tq_reproduced),
     失败时返回 (_invalid 结果, None)"""
     if not run_quant:
@@ -1180,7 +1225,7 @@ def _boundary_run_quant(run_quant: bool, quant_model_path: str, devices: str,
             deepseek_v4_query_block=deepseek_v4_query_block,
             deepseek_v4_key_block=deepseek_v4_key_block,
             chat_template_mode=chat_template_mode,
-            print_full_output=print_full_output)
+            print_full_output=print_full_output, sampling_trace_steps=sampling_trace_steps)
         tq_reproduced, summary = _summarize_transformers_runs(
             qt_outputs, num_runs, concurrency, bad_pattern)
         evidence["transformers_run"]["quant"] = summary
@@ -1206,7 +1251,8 @@ def _boundary_run_ref(run_ref: bool, ref_model_path: Optional[str],
                      deepseek_v4_query_block: Optional[int] = None,
                      deepseek_v4_key_block: Optional[int] = None,
                      chat_template_mode: str = "auto",
-                     print_full_output: bool = False) -> Optional[bool]:
+                     print_full_output: bool = False,
+                     sampling_trace_steps: int = 0) -> Optional[bool]:
     """transformers(ref) 路径运行 (可选); 失败时记录到 limitations 不中止"""
     if not (run_ref and ref_model_path):
         return None
@@ -1222,7 +1268,7 @@ def _boundary_run_ref(run_ref: bool, ref_model_path: Optional[str],
             deepseek_v4_query_block=deepseek_v4_query_block,
             deepseek_v4_key_block=deepseek_v4_key_block,
             chat_template_mode=chat_template_mode,
-            print_full_output=print_full_output)
+            print_full_output=print_full_output, sampling_trace_steps=sampling_trace_steps)
         ref_reproduced, summary = _summarize_transformers_runs(
             ref_outputs, num_runs, concurrency, bad_pattern)
         evidence["transformers_run"]["ref"] = summary
@@ -1318,6 +1364,7 @@ def run_boundary_cli(args):
         deepseek_v4_key_block=getattr(args, "deepseek_v4_key_block", None),
         chat_template_mode=getattr(args, "chat_template_mode", "auto"),
         boundary_issue_mode=getattr(args, "boundary_issue_mode", "reproducible"),
+        sampling_trace_steps=getattr(args, "sampling_trace_steps", 0),
         captured_logits_json=getattr(args, "captured_logits_json", None),
         captured_request_json=getattr(args, "captured_request_json", None),
         boundary_logits_cos_threshold=getattr(args, "boundary_logits_cos_threshold", 0.99),

@@ -1,6 +1,8 @@
 """Safe local report deletion tests."""
 
 import json
+import subprocess
+import sys
 import threading
 from functools import partial
 from http.server import ThreadingHTTPServer
@@ -14,6 +16,28 @@ from accuracy_checker.report_server import (
     ReportRequestHandler,
     delete_report_directory,
 )
+
+
+def test_report_server_rebuilds_without_site_packages(tmp_path):
+    run = tmp_path / "reports" / "example"
+    run.mkdir(parents=True)
+    (run / "report_data.json").write_text(json.dumps({
+        "overview": {"model_name": "offline-model"},
+        "run_status": "SUCCESS",
+        "run_mode": "l1",
+    }), encoding="utf-8")
+    script = """
+import sys
+from accuracy_checker import generate_index_html
+from accuracy_checker import html_report, report_server
+html_report._update_latest_report_link = lambda path: path
+generate_index_html(sys.argv[1])
+assert 'torch' not in sys.modules and 'transformers' not in sys.modules
+"""
+    subprocess.run([sys.executable, "-E", "-S", "-c", script, str(run.parent)],
+                   cwd=Path(__file__).resolve().parents[1], check=True)
+    page = (run.parent / "index.html").read_text(encoding="utf-8")
+    assert "offline-model" in page and "renderArchitecture" in page
 
 
 def test_delete_report_directory_and_rebuild_index(tmp_path, monkeypatch):

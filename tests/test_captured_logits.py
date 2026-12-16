@@ -256,3 +256,116 @@ def test_paired_vllm_request_rejects_text_prompt(tmp_path):
 
     with pytest.raises(ValueError, match="not re-tokenized"):
         load_captured_logits(str(response_path), request_path=str(request_path))
+
+
+def _load_json(tmp_path, payload):
+    path = tmp_path / "capture.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return load_captured_logits(str(path))
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("dense", [False, True])
+def test_sparse_nonmonotonic_positions_are_selected_exactly_once(tmp_path, batch, dense):
+    rows = [[0, 10], [1, 11], [2, 12]] if dense else [[2, 12], [0, 10]]
+    result = _load_json(tmp_path, {
+        "input_ids": [1, 2, 3], "positions": [2, 0],
+        "logits": [rows] if batch else rows,
+        "topk": [[{"token_id": tid, "logprob": -1.}] for tid, _ in rows],
+    })
+    assert result.token_positions == [2, 0]
+    assert result.logits.tolist() == [[2, 12], [0, 10]]
+    assert [r[0].token_id for r in result.topk] == [2, 0]
+
+
+def test_default_dense_batched_positions_follow_sequence_not_batch(tmp_path):
+    result = _load_json(tmp_path, {"input_ids": [1, 2, 3], "logits": [[[1], [2], [3]]]})
+    assert result.token_positions == [0, 1, 2]
+    assert result.logits.tolist() == [[1], [2], [3]]
+
+
+@pytest.mark.parametrize("payload", [
+    {"positions": [1, 0], "logits": {"0": [1], "1": [2]}},
+    {"records": [{"position": 1, "logits": [2]}, {"position": 0, "logits": [1]}]},
+])
+def test_explicit_row_keys_allow_permutation_without_double_selection(tmp_path, payload):
+    result = _load_json(tmp_path, {"input_ids": [3, 4], **payload})
+    assert result.token_positions == [1, 0]
+    assert result.logits.tolist() == [[2], [1]]
+
+
+@pytest.mark.parametrize("payload", [
+    {"positions": [2], "logits": [[1]]},
+    {"positions": [-1], "topk": [[{"id": 7}]]},
+    {"positions": [1, 1], "logits": [[1], [2]]},
+    {"positions": [1, 0], "logits": [[1], [2]]},
+    {"positions": [1.5], "logits": [[1]]},
+    {"positions": [0], "logits": [[1], [2], [3]]},
+    {"positions": [], "logits": [[1], [2]]},
+    {"logits": [[1]]},
+    {"records": [{"position": 3, "logits": [1]}]},
+    {"records": [{"logits": [1]}]},
+])
+def test_ambiguous_or_invalid_rows_fail_fast(tmp_path, payload):
+    with pytest.raises(ValueError):
+        _load_json(tmp_path, {"input_ids": [1, 2], **payload})
+
+
+def _compare_native(capture):
+    replay = LogitsCollection(
+        token_positions=capture.token_positions, input_ids=capture.input_ids,
+        logits=torch.tensor([[0., 2., 1., -1.]]), position_mode="captured_replay",
+    )
+    tok = type("T", (), {"decode": lambda self, ids: str(ids[0])})()
+    return compare_captured_topk(capture.topk, replay, tok, top_k=10)
+
+
+@pytest.mark.parametrize("rank", [2, 100, None])
+def test_observed_token_alone_does_not_prove_an_extra_candidate_rank(tmp_path, rank):
+    target = {"logprob": -5.}
+    first = {"logprob": -.1}
+    if rank is not None:
+        target.update(rank=rank)
+        first.update(rank=1)
+    capture = _load_json(tmp_path, {
+        "object": "text_completion",
+        "choices": [{"prompt_token_ids": [3, 2], "prompt_logprobs": [None, {"2": target, "1": first}]}],
+    })
+    assert capture.metadata["prompt_logprobs_top_k"] == 1
+    out = _compare_native(capture)
+    assert out.available_top_k == 1
+    assert out.ref_top1_margin == [None]
+    assert out.token_wise_top1_match == [True]
+    assert out.token_wise_topk_overlap == [1.]
+    assert [t.token_id for t in out.ref_topk[0]] == [1, 2]
+
+
+def test_paired_request_depth_and_ids_checked_with_response_ids(tmp_path):
+    payload = {"object": "text_completion", "choices": [{
+        "prompt_token_ids": [3, 2],
+        "prompt_logprobs": [None, {"2": {"logprob": -.5, "rank": 2},
+                                    "1": {"logprob": -.1, "rank": 1}}],
+    }]}
+    request, response = tmp_path / "request.json", tmp_path / "response.json"
+    request.write_text(json.dumps({"prompt": [3, 2], "prompt_logprobs": 2}))
+    response.write_text(json.dumps(payload))
+    capture = load_captured_logits(str(response), str(request))
+    assert capture.metadata["prompt_logprobs_top_k"] == 2
+    out = _compare_native(capture)
+    assert out.available_top_k == 2
+    assert out.ref_top1_margin == pytest.approx([.4])
+    assert out.topn_overlap_counts == {"1": [1], "2": [2]}
+    request.write_text(json.dumps({"prompt": [3, 1], "prompt_logprobs": 2}))
+    with pytest.raises(ValueError, match="token IDs differ"):
+        load_captured_logits(str(response), str(request))
+
+
+def test_no_known_rank_one_cannot_be_compared_as_top_one(tmp_path):
+    capture = _load_json(tmp_path, {
+        "object": "text_completion",
+        "choices": [{"prompt_token_ids": [3, 2], "prompt_logprobs": [None, {
+            "2": {"logprob": -.5, "rank": 2},
+        }]}],
+    })
+    with pytest.raises(ValueError, match="missing rank 1"):
+        _compare_native(capture)

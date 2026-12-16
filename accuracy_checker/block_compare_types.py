@@ -74,6 +74,7 @@ class BlockCompareResult:
     """单层对比结果"""
     layer_name: str
     metrics: Dict[str, float]
+    activation_profile: Optional[dict] = None
 
     @property
     def is_aligned(self) -> bool:

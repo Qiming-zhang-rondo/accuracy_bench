@@ -236,6 +236,10 @@ def test_v4_descriptor_lookup_accepts_runtime_and_native_expert_names():
         {"model.layers.0.mlp.experts.0.gate_proj.weight": "W8A8_DYNAMIC"},
         "layers.0.ffn.experts.0.w1.weight",
     ) == "W8A8_DYNAMIC"
+    assert _lookup_quant_descriptor(
+        {"layers.0.ffn.experts.0.w2.weight": "W8A8_DYNAMIC"},
+        "model.layers.0.mlp.experts.0.down_proj.weight",
+    ) == "W8A8_DYNAMIC"
 
 
 def test_official_v4_fp4_config_and_decode(tmp_path):
@@ -263,10 +267,6 @@ def test_official_v4_fp4_config_and_decode(tmp_path):
     expected = torch.zeros((1, 32))
     expected[0, :2] = torch.tensor([1.0, -2.0])
     torch.testing.assert_close(decoded, expected)
-    assert _lookup_quant_descriptor(
-        {"layers.0.ffn.experts.0.w2.weight": "W8A8_DYNAMIC"},
-        "model.layers.0.mlp.experts.0.down_proj.weight",
-    ) == "W8A8_DYNAMIC"
 
 
 def test_official_v4_reader_uses_native_quant_descriptor(tmp_path):
@@ -391,9 +391,25 @@ def test_boundary_v4_split_expert_store_preserves_forward():
         assert torch.equal(down, weights[f"{native}.{expert_id}.w2.weight"])
 
 
+def _assert_exact_dense_ranking(actual, expected, scores):
+    """Require identical keys and scores at every rank, including padding.
+
+    A full-width torch.topk and a running merge need not enumerate *equal*
+    ReLU scores in the same order. Neither a changed set nor swapping any
+    two distinct scores is acceptable.
+    """
+    torch.testing.assert_close(actual.sort().values, expected.sort().values)
+    def ranked(ids):
+        values = scores.gather(-1, ids.clamp_min(0).long())
+        return values.masked_fill(ids == -1, -torch.inf)
+
+    torch.testing.assert_close(ranked(actual), ranked(expected), rtol=0, atol=0)
+
+
 def test_glm_query_parallel_topk_is_exact_and_ordered_on_cpu():
     """Query shards must match one-device causal running-topk exactly."""
     from accuracy_checker.glm_dsa_blockwise import (
+        _compute_query_block_topk,
         _query_block_assignments,
         _tp_query_parallel_topk,
     )
@@ -435,7 +451,11 @@ def test_glm_query_parallel_topk_is_exact_and_ordered_on_cpu():
                 position_ids, mask, scale,
                 ["cpu", "cpu", "cpu"], "cpu",
             )
-            torch.testing.assert_close(actual, expected)
+            single = _compute_query_block_topk(
+                q, k, weights, 0, key_block, topk, position_ids, mask, scale,
+            )
+            torch.testing.assert_close(actual, single.to(torch.int32))
+            _assert_exact_dense_ranking(actual, expected, expected_scores)
 
 
 def test_glm_query_block_assignment_preserves_block_boundaries_and_balance():
@@ -515,7 +535,14 @@ def test_v4_query_parallel_indexer_blockwise_topk_is_exact_on_cpu():
         expected < causal.unsqueeze(-1), expected,
         torch.full_like(expected, -1),
     )
-    torch.testing.assert_close(actual, expected)
+    tiled = torch.cat([
+        _compute_indexer_query_block_topk(
+            q[:, i:i + 3], k, weights[:, i:i + 3], causal[:, i:i + 3],
+            key_block=4, top_k=topk, scale=scale,
+        ) for i in range(0, query_len, 3)
+    ], dim=1)
+    torch.testing.assert_close(actual, tiled)
+    _assert_exact_dense_ranking(actual, expected, scores)
 
 
 def test_glm_sparse_attention_online_softmax_matches_dense_selected_reference():

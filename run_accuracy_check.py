@@ -25,6 +25,7 @@ import torch
 
 from accuracy_checker.utils import auto_device, parse_dtype
 from accuracy_checker import AlignmentReport
+from accuracy_checker.model_evidence import build_model_evidence, descriptor_formats, input_evidence
 import logging
 
 
@@ -106,6 +107,8 @@ def parse_args():
                         help="[boundary] 直接粘贴完整 OpenAI/vLLM 请求 JSON")
     parser.add_argument("--request_json_stdin", action="store_true",
                         help="[boundary] 从 stdin 读取完整请求 JSON，适合超长 prompt")
+    parser.add_argument("--messages_stdin", action="store_true",
+                        help="[L1/L2/full] 从 stdin 读取 messages 数组，适合超长结构化输入")
     parser.add_argument("--prompt_stdin", action="store_true",
                         help="从 stdin 读取原始 prompt，适合 boundary/L1/full 超长文本")
     parser.add_argument("--target_layers", type=str, default=None,
@@ -170,8 +173,12 @@ def parse_args():
                         help="L2: 对 MLA attention 做细粒度拆分 (默认开启, 同时输出大子图+小子图)")
     parser.add_argument("--no_mla_fine", action="store_true",
                         help="L2: 关闭 MLA 细粒度拆分 (只输出粗粒度 self_attn)")
+    parser.add_argument("--activation_profile", action="store_true",
+                        help="[L1/full] 统计逐层原生激活与离群通道，独立于激活伪量化")
     parser.add_argument("--activation_quant", action="store_true",
                         help="L1: 启用激活伪量化 (类型由 --activation_quant_type 指定)")
+    parser.add_argument("--l2_activation_quant", choices=["auto", "on", "off"], default="auto",
+                        help="L2: 从 L1 缓存继承激活伪量化，或显式指定 on/off（旧缓存需显式指定）")
     parser.add_argument("--activation_quant_type", type=parse_activation_quant_type,
                         default="AUTO",
                         choices=["AUTO", "W8A8_MXFP8", "W4A8_MXFP", "W4A4_MXFP4", "W4A4_DYNAMIC", "W4A4_INT4_PER_GROUP"],
@@ -216,14 +223,16 @@ def parse_args():
     parser.add_argument("--model_type", type=str, default="auto",
                         choices=["auto", "dense", "moe",
                                  "glm_mla", "glm_moe_dsa",
-                                 "deepseek_v4",
+                                 "deepseek_v4", "deepseek_v41", "kimi_k31", "iquest_q1",
                                  "qwen3", "qwen3_moe", "qwen3_5_moe", "qwen3_vl",
                                  "qwen3_6", "qwen3_6_moe", "qwen4_exp", "qwen3_8_flash_next", "kimi_k3", "dspark"],
-                        help="L2: 模型类型 (默认 auto 自动检测; 偶尔需手动覆盖; "
+                        help="模型类型 (默认 auto 自动检测; 偶尔需手动覆盖; "
                              "qwen3=Qwen3/Qwen2, qwen3_moe=Qwen3 MoE, "
                              "qwen3_5_moe=Qwen3.5/3.6 official model_type, "
-                             "deepseek_v4=DeepSeek-V4 official Transformers model, "
+                             "deepseek_v4=DeepSeek-V4 official Transformers model, iquest_q1=IQuest-Q1, "
                              "qwen3_6=Qwen3.6 alias, kimi_k3=Kimi K3, "
+                             "deepseek_v41=DeepSeek-V4.1 Flash, kimi_k31=Kimi K3.1 Pro "
+                             "(text only, PP, grouped_dual, no generation KV cache), "
                              "dspark=standalone DSpark draft)")
     parser.add_argument("--dspark_sample", type=str, default=None,
                         help="[DSpark L1] verifier hidden-state .pt sample; required fields: "
@@ -283,6 +292,8 @@ def parse_args():
                         help="[boundary] 首批检测到 bad case 后提前停止")
     parser.add_argument("--print_full_output", action="store_true",
                         help="[boundary/inference] 在终端打印每次生成的完整文本")
+    parser.add_argument("--sampling_trace_steps", type=int, default=0,
+                        help="[boundary 必现] 跟踪每次生成前 N 步 LM Head 到采样的分数，0 关闭，最多 256")
     parser.add_argument("--repeat_4gram_max", type=float, default=None,
                         help="[boundary] 4-gram 重复比阈值，默认 0.5")
     parser.add_argument("--nonprintable_max", type=float, default=None,
@@ -308,7 +319,16 @@ def parse_args():
     parser.add_argument("--model_name", type=str, default="",
                         help="[full/report] 模型名, 写入报告 overview")
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    if not 0 <= args.sampling_trace_steps <= 256:
+        parser.error("--sampling_trace_steps 应在 0 到 256 之间")
+    if args.sampling_trace_steps and (
+        _resolve_mode(args) != "boundary" or args.boundary_issue_mode != "reproducible"
+    ):
+        parser.error("--sampling_trace_steps 仅用于 --mode boundary 的必现生成，偶现重放没有采样步骤")
+    if args.activation_profile and _resolve_mode(args) not in ("l1", "full"):
+        parser.error("--activation_profile 仅用于 --mode l1 或 full")
+    return args
 
 
 # ---------------------------------------------------------------------------
@@ -396,7 +416,30 @@ def _resolve_input(args, tokenizer=None):
         thinking=getattr(args, "thinking", "chat"),
         chat_template_mode=getattr(args, "chat_template_mode", "auto"),
     )
+    args._report_input = input_evidence(
+        resolved["input_ids"], source_kind, getattr(args, "chat_template_mode", "auto"),
+    )
     return resolved["rendered_text"], resolved["input_ids"]
+
+
+def _report_prompt(args):
+    """Use the supplied source for display, including cached L2 file inputs."""
+    if getattr(args, "messages", None):
+        return args.messages, "messages"
+    path = getattr(args, "prompt_file", None)
+    if not path:
+        return getattr(args, "prompt", "") or "", "prompt"
+    try:
+        with open(path, encoding="utf-8") as f:
+            if path.lower().endswith((".txt", ".text", ".prompt")):
+                return f.read(), "prompt"
+            raw = json.load(f)
+            messages = raw.get("messages") if isinstance(raw, dict) else raw
+            if isinstance(messages, list) and messages and isinstance(messages[0], list):
+                messages = messages[0]
+            return json.dumps(messages, ensure_ascii=False), "messages"
+    except (ValueError, OSError):
+        return "", "unknown"
 
 
 def _resolve_logits_top_k(args) -> int:
@@ -511,7 +554,7 @@ def _parse_dev_list(dev_str):
         d = d.strip()
         if not d:
             continue
-        if d.startswith('npu:') or d.startswith('cuda:'):
+        if d == 'cpu' or d.startswith(('npu:', 'cuda:')):
             devs.append(d)
         else:
             devs.append(f'npu:{d}')
@@ -539,6 +582,8 @@ def _validate_standalone_dspark_args(args, mode: str, standalone_dspark: bool):
         )
     if mode != "l1":
         return
+    if getattr(args, "activation_profile", False):
+        raise ValueError("standalone DSpark 不支持 --activation_profile")
     if args.quant_method != "dequantize":
         raise ValueError(
             "standalone DSpark L1 仅支持 --quant_method dequantize；"
@@ -601,7 +646,10 @@ def run_hf_l1(args, ref_device, target_device, dtype):
     # Install the portable import surface before AutoTokenizer/model dynamic
     # module resolution so --kimi_kda_backend=torch also works without FLA.
     from accuracy_checker.kimi_fla_shim import ensure_kimi_torch_import_path
-    kimi_shim_active = ensure_kimi_torch_import_path(
+    from accuracy_checker.text_adapters import text_adapter
+    from accuracy_checker.model_loader import _read_raw_model_config
+    native_text = text_adapter(_read_raw_model_config(args.ref_model))
+    kimi_shim_active = not native_text and ensure_kimi_torch_import_path(
         requested_backend=getattr(args, "kimi_kda_backend", "auto"),
         devices=(ref_device, target_device),
         model_type=getattr(args, "model_type", "auto"),
@@ -644,7 +692,11 @@ def run_hf_l1(args, ref_device, target_device, dtype):
     logger.info("  L1: 逐Block对比 (HF Model)")
     logger.info("=" * 70)
 
-    tokenizer = AutoTokenizer.from_pretrained(args.ref_model, trust_remote_code=True)
+    if native_text:
+        from accuracy_checker.inference_check import _hf_load_tokenizer
+        tokenizer = _hf_load_tokenizer(args.ref_model, verbose=True)
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(args.ref_model, trust_remote_code=True)
 
     logits_top_k = _resolve_logits_top_k(args)
     logger.info(f"  logits Top-K: {logits_top_k} (generation config/CLI override)")
@@ -682,13 +734,20 @@ def run_hf_l1(args, ref_device, target_device, dtype):
             input_ids,
             layers_per_shard=args.layers_per_shard,
             cache_prompt=cache_prompt,
+            activation_profile=getattr(args, "activation_profile", False),
         )
     else:
         l1_report = comparator.compare(
             prompt_text,
             layers_per_shard=args.layers_per_shard,
             cache_prompt=cache_prompt,
+            activation_profile=getattr(args, "activation_profile", False),
         )
+    args._report_formats = {
+        side: descriptor_formats(getattr(comparator, f"_{side}_quant_desc", None))
+        for side in ("ref", "quant")
+    }
+    args._report_cache_run = getattr(comparator, "_cache_run_id", None)
     return l1_report
 
 
@@ -711,6 +770,12 @@ def run_hf_l2(args, ref_device, target_device, dtype, bad_layers):
     logger.info("=" * 70)
 
     prompt_text = _cache_input_identity(args)
+    l2_activation = getattr(args, 'l2_activation_quant', 'auto')
+    if l2_activation == 'off' and args.activation_quant:
+        raise ValueError('--activation_quant conflicts with --l2_activation_quant off')
+    activation_requested = (True if args.activation_quant else None) if l2_activation == 'auto' else l2_activation == 'on'
+    if getattr(args, "mode", "") == "l2" or getattr(args, "l2", False):
+        args._report_activation_request = "auto" if activation_requested is None else activation_requested
     results = diagnose_layers(
         ref_model_path=args.ref_model,
         quant_model_path=args.quant_model,
@@ -722,7 +787,18 @@ def run_hf_l2(args, ref_device, target_device, dtype, bad_layers):
         rotation_matrix=args.rotation_matrix,
         mla_fine=getattr(args, 'mla_fine', True) and not getattr(args, 'no_mla_fine', False),
         model_type=getattr(args, 'model_type', 'auto'),
+        dtype=dtype,
+        activation_quant=activation_requested,
+        activation_quant_type=args.activation_quant_type,
+        activation_quant_backend=args.activation_quant_backend,
+        activation_quant_group_size=args.activation_quant_group_size,
     )
+    if results and results[0].get('activation_replay', {}).get('enabled'):
+        replay = results[0]['activation_replay']
+        args.activation_quant = True
+        args.activation_quant_type = replay['type']
+        args.activation_quant_backend = replay['backend']
+        args.activation_quant_group_size = replay['group_size']
     print_report(results)
     return results
 
@@ -764,11 +840,11 @@ def _run_logits(args, ref_device, target_device, dtype):
         from accuracy_checker.model_loader import load_model_for_comparison
 
         tokenizer = AutoTokenizer.from_pretrained(args.ref_model, trust_remote_code=True)
-        ref_model = load_model_for_comparison(
+        ref_model, _ = load_model_for_comparison(
             args.ref_model, device=ref_device, dtype=dtype, use_fake_quant=False)
-        quant_model = load_model_for_comparison(
+        quant_model, _ = load_model_for_comparison(
             args.quant_model, device=target_device, dtype=dtype,
-            quant_method=args.quant_method, use_fake_quant=(args.quant_method == "fake_quant"))
+            use_fake_quant=(args.quant_method == "fake_quant"))
         ref_model.eval(); quant_model.eval()
         rendered_text, input_ids = _resolve_input(args, tokenizer)
         ref_lc = collect_logits(
@@ -882,6 +958,7 @@ def _mode_boundary(args):
         deepseek_v4_key_block=getattr(args, "deepseek_v4_key_block", None),
         chat_template_mode=getattr(args, "chat_template_mode", "auto"),
         print_full_output=getattr(args, "print_full_output", False),
+        sampling_trace_steps=getattr(args, "sampling_trace_steps", 0),
         boundary_issue_mode=getattr(args, "boundary_issue_mode", "reproducible"),
         captured_logits_json=getattr(args, "captured_logits_json", None),
         captured_request_json=getattr(args, "captured_request_json", None),
@@ -946,8 +1023,12 @@ def _mode_boundary(args):
         from accuracy_checker.html_report import compact_report_for_html
         quant_runs = transformers_runs.get("quant", {}).get("runs", [])
         ref_runs = transformers_runs.get("ref", {}).get("runs", [])
-        boundary_runs = list(quant_runs) + list(ref_runs)
-        prompt_text = args.prompt or ""
+        boundary_runs = [
+            dict(run, model_kind=kind)
+            for kind, runs in (("quant", quant_runs), ("ref", ref_runs))
+            for run in runs
+        ]
+        prompt_text, input_mode = ("", "messages") if messages else _report_prompt(args)
         for message in messages or []:
             if message.get("role") == "user":
                 prompt_text = message.get("content", "") or ""
@@ -958,7 +1039,9 @@ def _mode_boundary(args):
             d, quant, prompt=prompt_text, ref_model_path=args.ref_model
         )
         captured_summary = d.get("evidence", {}).get("captured_logits_replay")
+        model_evidence = build_model_evidence(args, "boundary", boundary=d)
         compact_payload = compact_report_for_html({
+            "model_evidence": model_evidence,
             "overview": {"captured_replay": captured_summary or {}},
             "logits": (
                 (captured_summary or {}).get("logits_data")
@@ -980,8 +1063,9 @@ def _mode_boundary(args):
             quant_format=getattr(args, "quant_format", "") or "",
             device_mode=str(devices),
             prompt=prompt_text,
-            input_mode=("captured_logits" if getattr(args, "boundary_issue_mode", "reproducible") == "intermittent" else "messages"),
+            input_mode=("captured_logits" if getattr(args, "boundary_issue_mode", "reproducible") == "intermittent" else input_mode),
             run_mode="boundary",
+            model_evidence=model_evidence,
         )
         report_data.overview.boundary_issue_mode = getattr(
             args, "boundary_issue_mode", "reproducible"
@@ -1087,6 +1171,7 @@ def _write_stage_report_artifacts(args, report, mode):
         or getattr(args, "devices", None)
         or getattr(args, "device", "")
     )
+    prompt_text, input_mode = _report_prompt(args)
     report_data = assemble_report(
         l1_report=report.l1,
         l2_results=report.l2_reports,
@@ -1095,14 +1180,15 @@ def _write_stage_report_artifacts(args, report, mode):
         quant_model_path=args.quant_model or "",
         quant_format=args.quant_format or "",
         device_mode=str(device_mode or ""),
-        prompt=(getattr(args, "messages", None) or args.prompt or ""),
-        input_mode="messages" if getattr(args, "messages", None) else "prompt",
+        prompt=prompt_text,
+        input_mode=input_mode,
         quant_method=getattr(args, "quant_method", "") or "",
         activation_quant_enabled=bool(getattr(args, "activation_quant", False)),
         activation_quant_type=getattr(args, "activation_quant_type", "") or "",
         activation_quant_backend=getattr(args, "activation_quant_backend", "") or "",
         activation_quant_group_size=getattr(args, "activation_quant_group_size", None),
         run_mode=mode,
+        model_evidence=build_model_evidence(args, mode, l2_results=report.l2_reports),
     )
     json_path = os.path.join(out_dir, "report_data.json")
     with open(json_path, "w", encoding="utf-8") as f:
@@ -1211,12 +1297,17 @@ def _build_inference_compare_from_boundary(
     quant_tokens = []
     try:
         from transformers import AutoTokenizer
-        quant_tok = AutoTokenizer.from_pretrained(
-            quant_model_path, trust_remote_code=True, local_files_only=True)
-        ref_tok = quant_tok
-        if ref_text and ref_model_path:
-            ref_tok = AutoTokenizer.from_pretrained(
-                ref_model_path, trust_remote_code=True, local_files_only=True)
+        from accuracy_checker.model_loader import _read_raw_model_config
+        from accuracy_checker.text_adapters import text_adapter
+
+        def display_tokenizer(path):
+            if text_adapter(_read_raw_model_config(path)):
+                from accuracy_checker.adapter_tokenizer import load_text_tokenizer
+                return load_text_tokenizer(path)
+            return AutoTokenizer.from_pretrained(path, trust_remote_code=True, local_files_only=True)
+
+        quant_tok = display_tokenizer(quant_model_path)
+        ref_tok = display_tokenizer(ref_model_path) if ref_text and ref_model_path else quant_tok
         ref_tokens = ref_tok.tokenize(ref_text) if ref_text else []
         quant_tokens = quant_tok.tokenize(quant_text) if quant_text else []
     except Exception as e:
@@ -1356,10 +1447,11 @@ def _full_build_inference_compare(args, boundary_dict):
 
 
 def _full_assemble_and_write(args, l1_report, l2_results, boundary_dict,
-                              logits_comp, inference_compare):
+                              logits_comp, inference_compare, l0=None):
     """[full] 组装 ReportData 并写 JSON + HTML + index。"""
     from accuracy_checker import assemble_report, generate_product_html_report
     logger.info("\n" + "-" * 50 + "\n  [full] 6/6 报告组装 (JSON + HTML)\n" + "-" * 50)
+    prompt_text, input_mode = _report_prompt(args)
     report_data = assemble_report(
         l1_report=l1_report,
         l2_results=l2_results,
@@ -1371,14 +1463,15 @@ def _full_assemble_and_write(args, l1_report, l2_results, boundary_dict,
         quant_model_path=args.quant_model or "",
         quant_format=args.quant_format,
         device_mode=args.devices or args.device,
-        prompt=(getattr(args, "messages", None) or args.prompt or ""),
-        input_mode="messages" if getattr(args, "messages", None) else "prompt",
+        prompt=prompt_text,
+        input_mode=input_mode,
         quant_method=getattr(args, "quant_method", "") or "",
         activation_quant_enabled=bool(getattr(args, "activation_quant", False)),
         activation_quant_type=getattr(args, "activation_quant_type", "") or "",
         activation_quant_backend=getattr(args, "activation_quant_backend", "") or "",
         activation_quant_group_size=getattr(args, "activation_quant_group_size", None),
         run_mode="full",
+        model_evidence=build_model_evidence(args, "full", l2_results=l2_results, l0=l0),
     )
     logger.info(f"  run_status = {report_data.run_status}")
 
@@ -1409,7 +1502,7 @@ def _mode_full(args):
     ref_device, target_device, dtype = _resolve_devices(args)
 
     # L0
-    _full_run_l0(args)
+    l0 = _full_run_l0(args)
 
     # Boundary 的设备布局与 L1/L2 不同（例如 Quant-only 独占 16 卡），独立运行。
     logger.info("\n  [full] 跳过 Boundary (请用 --mode boundary 单独跑)")
@@ -1438,7 +1531,7 @@ def _mode_full(args):
 
     # 组装 ReportData
     _full_assemble_and_write(args, l1_report, l2_results, boundary_dict,
-                              logits_comp, inference_compare)
+                              logits_comp, inference_compare, l0=l0)
 
 
 def _mode_report(args):
@@ -1532,9 +1625,8 @@ def _mode_inference(args):
 
         def _run_one(model_path, device, name, quant_method="dequantize"):
             tok = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
-            model = load_model_for_comparison(
+            model, _ = load_model_for_comparison(
                 model_path, device=device, dtype=dtype,
-                quant_method=quant_method,
                 use_fake_quant=(quant_method == "fake_quant"))
             model.eval()
             from accuracy_checker.input_resolver import resolve_model_input
@@ -1610,9 +1702,26 @@ def main():
         return
 
     mode = _resolve_mode(args)
-    # Long L1/full prompts can be streamed through stdin just like Boundary.
-    # Boundary consumes its stdin inside _mode_boundary because it may contain
-    # either a request JSON or a raw prompt; other modes only need plain text.
+    if mode in ("l1", "l2", "full", "boundary"):
+        from accuracy_checker.text_adapters import validate_request
+        validate_request(args, mode)
+    if mode in ("l1", "l2", "full", "boundary") and (
+        args.prefill_parallel == "tp" or args.quant_method == "fake_quant"
+    ):
+        from accuracy_checker.model_loader import _read_raw_model_config
+        if any(path and _read_raw_model_config(path).get("model_type") == "iquest_q1"
+               for path in (args.ref_model, args.quant_model)):
+            if args.prefill_parallel == "tp":
+                raise ValueError("IQuest-Q1 supports --prefill_parallel pp; TP is unavailable")
+            if mode != "boundary":
+                raise ValueError("IQuest-Q1 requires --quant_method dequantize for indexed weights")
+    if getattr(args, "messages_stdin", False):
+        if (mode not in {"l1", "l2", "full"} or args.prompt_stdin or args.request_json_stdin
+                or args.prompt_file or args.messages or args.request_json):
+            raise ValueError("--messages_stdin requires a single messages input in L1/L2/full")
+        args.messages = sys.stdin.read()
+        if not _parse_messages(args):
+            raise ValueError("--messages_stdin requires a nonempty messages array")
     if getattr(args, "prompt_stdin", False) and mode != "boundary":
         args.prompt = sys.stdin.read()
     if args.max_new_tokens is None and mode != "boundary":

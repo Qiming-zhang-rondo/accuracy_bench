@@ -32,6 +32,8 @@ import logging
 
 logger = logging.getLogger(__name__)
 _INFERRED_QUANT_WARNINGS = set()
+from .text_adapters import K31, V41, final_modules, text_adapter
+
 _DEEPSEEK_V4_FP4_MARKER = "__acc_deepseek_v4_fp4__"
 _NATIVE_FP8_MARKER = "__acc_native_fp8__"
 _NATIVE_FP8_DECODE_LOGGED = False
@@ -91,7 +93,9 @@ def _looks_like_deepseek_v4_config(raw_config: Dict[str, Any]) -> bool:
     architectures = [
         str(name).lower() for name in (raw_config.get("architectures") or [])
     ]
-    if model_type == "deepseek_v4" or any("deepseekv4" in name for name in architectures):
+    if text_adapter(raw_config):
+        return False
+    if model_type == "deepseek_v4" or "deepseekv4forcausallm" in architectures:
         return True
     # Some converted/rotated checkpoints retain ``deepseek_v3`` as the
     # model_type even though the actual graph is V4.  Require multiple V4-only
@@ -107,6 +111,18 @@ def _looks_like_deepseek_v4_config(raw_config: Dict[str, Any]) -> bool:
 def _load_model_config(model_path: str):
     """Load AutoConfig, correcting converted V4 checkpoints misread as V3."""
     raw_config = _read_raw_model_config(model_path)
+    adapter = text_adapter(raw_config)
+    if adapter == V41:
+        from .deepseek_v41 import DeepseekV41Config
+        config = DeepseekV41Config.from_dict(raw_config)
+        config._name_or_path = os.path.abspath(model_path)
+        return config
+    if adapter == K31:
+        from .kimi_k31 import KimiK31Config
+        return KimiK31Config(**raw_config)
+    if raw_config.get("model_type") == "iquest_q1":
+        from .iquest_q1 import IQuestQ1Config
+        return IQuestQ1Config.from_dict(raw_config)
     config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
     if not _looks_like_deepseek_v4_config(raw_config):
         return config
@@ -142,6 +158,8 @@ def require_model_runtime_support(model_path: str) -> None:
     installed Transformers package.
     """
     raw_config = _read_raw_model_config(model_path)
+    if text_adapter(raw_config):
+        return  # Local text implementations do not depend on AutoConfig registration.
     from .qwen4_exp import is_qwen4
     if is_qwen4(raw_config):
         try:
@@ -379,6 +397,9 @@ def is_deepseek_v4_fp4_model(model_path: str) -> bool:
             config = json.load(handle)
     except (OSError, json.JSONDecodeError):
         return False
+    if text_adapter(config) == V41:
+        quant = config.get("quantization_config") or {}
+        return str(quant.get("expert_dtype", config.get("expert_dtype", ""))).lower() == "fp4"
     return (
         str(config.get("model_type", "")).lower() == "deepseek_v4"
         and str(config.get("expert_dtype", "")).lower() == "fp4"
@@ -403,6 +424,10 @@ def native_quant_description(model_path: str) -> Optional[dict]:
 
 def is_compressed_tensors_model(model_path: str) -> bool:
     """检查是否是 compressed-tensors 量化模型"""
+    # Converted text checkpoints can retain the original nested MXFP4 metadata.
+    if (os.path.isfile(os.path.join(model_path, "quant_model_description.json"))
+            and text_adapter(_read_raw_model_config(model_path)) == K31):
+        return False
     config_path = os.path.join(model_path, "config.json")
     if os.path.exists(config_path):
         try:
@@ -557,6 +582,9 @@ def dequantize_weight_mxfp8(
     dtype: torch.dtype = torch.bfloat16,
 ) -> Tensor:
     """W8A8_MXFP8 per-block 反量化"""
+    # msModelSlim may store the E4M3FN payload in a U8 safetensors field.
+    if weight_e4m3.dtype == torch.uint8:
+        weight_e4m3 = weight_e4m3.view(torch.float8_e4m3fn)
     shared_exp = weight_scale_u8.float() - 127.0
     scale_value = torch.pow(2.0, shared_exp)
     scale_broad = scale_value.repeat_interleave(block_size, dim=1)
@@ -1383,6 +1411,9 @@ class ShardWeightReader:
         direct_candidates = [key]
         # Text-only Qwen4 runtime omits the vision container, not its weights'
         # semantics. Preserve the on-disk key for safe_open and quant scales.
+        if key.startswith("language_model."):
+            direct_candidates.append(key[len("language_model."):])
+            direct_candidates.append("model." + key)
         if key.startswith("model."):
             direct_candidates.append("model.language_model." + key[len("model."):])
         for prefix in ("model.model.", "model."):
@@ -1411,8 +1442,9 @@ class ShardWeightReader:
 
     def _deepseek_v4_native_key(self, key: str) -> Optional[str]:
         """Map the official in-memory V4 names to released checkpoint names."""
-        if not any(".attn." in name or ".ffn." in name
-                   for name in self.weight_map):
+        if not hasattr(self, "_native_dsv4"):
+            self._native_dsv4 = any(".attn." in name or ".ffn." in name for name in self.weight_map)
+        if not self._native_dsv4:
             return None
         if key == "model.embed_tokens.weight" and "embed.weight" in self.weight_map:
             return "embed.weight"
@@ -1944,6 +1976,9 @@ def _load_msslim_quant_param(name: str, param, sf_reader: ShardWeightReader,
     # directories retain a quant_model_description.json that does not describe
     # native GLM FP8 accurately.  If the payload itself is float8 and carries
     # weight_scale_inv, decode it before consulting that descriptor.
+    quant_type = normalize_quant_type(
+        _quant_desc_type_for_reader(quant_desc_str, weight_key, sf_reader)
+    )
     if name.endswith(".weight"):
         actual_weight = sf_reader.get_tensor(name)
         if actual_weight is not None and str(actual_weight.dtype).startswith("torch.float8"):
@@ -1951,6 +1986,20 @@ def _load_msslim_quant_param(name: str, param, sf_reader: ShardWeightReader,
             actual_scale = sf_reader.get_tensor(f"{actual_base}.weight_scale_inv")
             if actual_scale is None:
                 actual_scale = sf_reader.get_tensor(f"{actual_base}.weight_scale")
+                if (quant_type == "W8A8_MXFP8" and actual_scale is not None
+                        and actual_scale.dtype == torch.uint8):
+                    # The same E4M3 payload also stores MX weights. Preserve the
+                    # declared activation format for the L1 Linear QDQ hook.
+                    if (actual_weight.dtype != torch.float8_e4m3fn or actual_weight.ndim != 2
+                            or actual_weight.shape[1] % 32
+                            or actual_scale.shape != (actual_weight.shape[0], actual_weight.shape[1] // 32)):
+                        raise ValueError(f"{name}: W8A8_MXFP8 expects E4M3FN weights and E8M0 scales [out, in/32]")
+                    if use_fake_quant:
+                        return False
+                    decoded = dequantize_weight_mxfp8(actual_weight, actual_scale, dtype=dtype)
+                    _assign_param_checked(name, param, decoded, quant_type)
+                    param._acc_quant_type = quant_type
+                    return True
             if actual_scale is not None:
                 decoded = dequantize_native_fp8_weight(
                     actual_weight,
@@ -1997,10 +2046,6 @@ def _load_msslim_quant_param(name: str, param, sf_reader: ShardWeightReader,
             _assign_param_checked(name, param, decoded, "native FP8 decode")
             param._acc_quant_type = "FP8_E4M3"
             return True
-    quant_type = normalize_quant_type(
-        _quant_desc_type_for_reader(quant_desc_str, weight_key, sf_reader)
-    )
-
     # FLOAT 或未知类型: 直接读 tensor 赋值 (与原 FLOAT/unknown 合并分支一致)
     if quant_type == "FLOAT" or quant_type not in _KNOWN_QUANT_TYPES:
         weight_data = sf_reader.get_tensor(name)
@@ -2273,6 +2318,42 @@ def load_layer_weights_indexed(
 
     from .qwen4_exp import is_qwen4
     qwen4 = is_qwen4(getattr(model, "config", None))
+    iquest = getattr(getattr(model, "config", None), "model_type", None) == "iquest_q1"
+    adapter = text_adapter(getattr(model, "config", None))
+    if adapter:
+        from .model_structure import get_model_components
+        parts = get_model_components(model)
+        if load_embed_only:
+            selected = (parts.embed,)
+            strict_embed_only = True
+        elif load_norm_head_only:
+            selected = final_modules(model)
+            strict_final_only = True
+        else:
+            selected = [parts.layers[i] for i in layers]
+        for module in selected:
+            if any(p.is_meta for p in module.parameters()):
+                module.to_empty(device="cpu")
+    if iquest:
+        selected = ([model.model.embed_tokens] if load_embed_only else
+                    [model.model.norm, model.lm_head] if load_norm_head_only else
+                    [model.model.layers[i] for i in layers])
+        for module in selected:
+            experts = getattr(getattr(module, "mlp", None), "experts", None)
+            if experts is not None:
+                # Grouped replay only needs placeholders. Restore true shapes
+                # when the same skeleton is later reused for resident replay.
+                c = model.config
+                shapes = {"fc": (c.num_experts, 2 * c.intermediate_size, c.hidden_size),
+                          "proj": (c.num_experts, c.hidden_size, c.intermediate_size)}
+                for key, shape in shapes.items():
+                    tensor = getattr(experts, key)
+                    shape = (1, 1, 1) if skip_routed_experts else shape
+                    if tensor.shape != shape:
+                        replacement = torch.empty(shape, dtype=dtype, device=tensor.device)
+                        setattr(experts, key, nn.Parameter(replacement, requires_grad=False))
+            if any(p.is_meta for p in module.parameters()):
+                module.to_empty(device="cpu")
     if qwen4:
         from .utils import get_model_components
         parts = get_model_components(model)
@@ -2299,25 +2380,17 @@ def load_layer_weights_indexed(
     strict_final_param_ids = None
     strict_final_buffer_ids = None
     if load_norm_head_only and strict_final_only:
-        from .utils import get_norm_module, get_lm_head_module, get_model_components
-        text_model = get_model_components(model).text_model
-        final_modules = tuple(
-            module for module in (
-                get_norm_module(model), get_lm_head_module(model),
-                getattr(text_model, "hc_head", None),
-                getattr(text_model, "hyper_connection_mixer", None),
-            ) if module is not None
-        )
-        if not final_modules:
+        selected_final = final_modules(model)
+        if not selected_final:
             raise RuntimeError(
                 "Strict final load requested but no final norm/lm_head was found"
             )
         strict_final_param_ids = {
-            id(param) for module in final_modules
+            id(param) for module in selected_final
             for param in module.parameters()
         }
         strict_final_buffer_ids = {
-            id(buf) for module in final_modules
+            id(buf) for module in selected_final
             for buf in module.buffers()
         }
 
@@ -2368,13 +2441,31 @@ def load_layer_weights_indexed(
             skipped_count += 1
             continue
 
+        if iquest and name.endswith((".mlp.experts.fc", ".mlp.experts.proj")):
+            if name.endswith(".fc"):
+                _load_iquest_experts(model, layer_idx, sf_reader, quant_desc_str, dtype)
+            loaded_count += 1
+            continue
+        expected_shape = param.shape
+        param_dtype = torch.float32 if iquest and name.endswith(".mlp.router.weight") else dtype
+        if adapter:
+            # The local backbone declares FP32 router/HC and KDA state explicitly.
+            param_dtype = param.dtype
         result = _load_single_param(
             name, param, sf_reader, quant_desc_str, is_quant, is_ct,
-            dtype, use_fake_quant, skip_routed_experts, verbose,
+            param_dtype, use_fake_quant, skip_routed_experts, verbose,
         )
         if result == "loaded":
+            if adapter and param.shape != expected_shape:
+                raise ValueError(f"{adapter} {name}: {param.shape} != expected {expected_shape}")
+            if iquest and param.shape != expected_shape:
+                raise ValueError(f"IQuest-Q1 {name} shape {param.shape} != expected {expected_shape}")
             loaded_count += 1
         else:
+            if adapter:
+                raise ValueError(f"{adapter} required parameter was not loaded: {name} ({result})")
+            if iquest:
+                raise ValueError(f"IQuest-Q1 required parameter was not loaded: {name} ({result})")
             if qwen4:
                 raise ValueError(f"Qwen4 required parameter was not loaded: {name} ({result})")
             skipped_count += 1
@@ -2391,6 +2482,20 @@ def load_layer_weights_indexed(
         logger.info(f"  加载了 {loaded_count} 个权重 (含 buffer), 跳过了 {skipped_count} 个")
 
     return loaded_count
+
+
+def _load_iquest_experts(model, index, reader, descriptor, dtype):
+    """L2 / resident path loads one block of dense BF16 expert matrices."""
+    from .iquest_experts import load_iquest_expert
+    c = model.config
+    experts = model.model.layers[index].mlp.experts
+    prefix = f"model.layers.{index}.mlp.experts"
+    for i in range(c.num_experts):
+        fc, proj = load_iquest_expert(reader, prefix, i, descriptor or {}, dtype, num_experts=c.num_experts)
+        if fc.shape != (2*c.intermediate_size, c.hidden_size) or proj.shape != (c.hidden_size, c.intermediate_size):
+            raise ValueError(f"IQuest-Q1 expert {prefix}.{i}: invalid shapes {fc.shape}, {proj.shape}")
+        experts.fc.data[i].copy_(fc)
+        experts.proj.data[i].copy_(proj)
 
 
 def _load_raw_param(name: str, param, sf_reader: ShardWeightReader,
@@ -3167,8 +3272,9 @@ def create_model_skeleton(
 
     require_model_runtime_support(model_path)
     is_dspark = is_dspark_checkpoint(model_path)
+    adapter = text_adapter(_read_raw_model_config(model_path))
     use_kimi_streaming_skeleton = (
-        streaming_experts and is_kimi_k3_checkpoint(model_path)
+        not adapter and streaming_experts and is_kimi_k3_checkpoint(model_path)
     )
     # 加载config。DSpark 不能交给 AutoModelForCausalLM，否则会按 verifier 的
     # model_type 创建普通 Qwen/Gemma 模型并丢掉 Markov/confidence head。
@@ -3204,6 +3310,16 @@ def create_model_skeleton(
         kimi_expert_counts, kimi_model_cls = kimi_streaming_context
         if is_dspark:
             model, config = _create_dspark_model_from_config(model_path, dtype)
+        elif adapter == V41:
+            from .deepseek_v41 import DeepseekV41ForCausalLM
+            config.dtype = dtype
+            model = DeepseekV41ForCausalLM(config)
+        elif adapter == K31:
+            from .kimi_k31 import KimiK31ForConditionalGeneration
+            model = KimiK31ForConditionalGeneration(config, streaming_experts=True, dtype=dtype)
+        elif getattr(config, "model_type", None) == "iquest_q1":
+            from .iquest_q1 import IQuestQ1ForCausalLM
+            model = IQuestQ1ForCausalLM(config).to(dtype=dtype)
         elif is_qwen4(config):
             # The tool compares text only. The upstream text CausalLM retains
             # PLE/QSA/cache behavior without allocating an unused vision tower.
@@ -3243,7 +3359,9 @@ def create_model_skeleton(
                 # 设置 dtype
                 for p in model.parameters():
                     p.data = p.data.to(dtype)
-    if is_qwen4(config):
+    if adapter or getattr(config, "model_type", None) == "iquest_q1":
+        model._acc_bench_lazy_meta = True
+    elif is_qwen4(config):
         install_lazy_ple(model, model_path)
         model._acc_bench_lazy_meta = True
     elif use_kimi_streaming_skeleton:
@@ -3395,6 +3513,18 @@ def load_model_for_comparison(
 
     # Full-load mode (single device)
     single_device = device.split(',')[0] if isinstance(device, str) and ',' in device else device
+
+    if _read_raw_model_config(model_path).get("model_type") == "iquest_q1":
+        if use_fake_quant and is_quant:
+            raise ValueError("IQuest-Q1 indexed checkpoint loading requires --quant_method dequantize")
+        from .inference_check import _hf_create_skeleton, distribute_model
+        from .qwen4_exp import load_boundary_weights
+        # Standalone generation and fallback logits both run on a single
+        # device. Use the same indexed experts as Boundary for the 320B model.
+        model, _, _ = _hf_create_skeleton(model_path, dtype, verbose)
+        distribute_model(model, [str(single_device)])
+        load_boundary_weights(model, model_path, dtype)
+        return model.eval(), is_quant
 
     if is_quant and use_fake_quant and not native_fp8:
         if verbose:

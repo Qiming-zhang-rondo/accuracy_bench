@@ -128,18 +128,22 @@ def load_latest_l1_cache_manifest(ref_model_path, quant_model_path, prompt,
 
 
 def save_cache(model_path, prompt, seqlen, target_layer, side, quant_mode,
-               tensor, layer_state=None, input_ids=None):
+               tensor, layer_state=None, input_ids=None, replay_config=None, run_id=None):
     cache_dir = get_cache_dir()
     os.makedirs(cache_dir, exist_ok=True)
     key = _cache_key(model_path, prompt, seqlen, target_layer, side, quant_mode)
     path = os.path.join(cache_dir, key)
-    if layer_state is None and input_ids is None:
+    if layer_state is None and input_ids is None and replay_config is None and run_id is None:
         payload = tensor.cpu()
     else:
         payload = {
             "hidden_states": tensor.cpu(),
-            "layer_state": layer_state.cpu() if layer_state is not None else None,
+            "layer_state": ({k: v.detach().cpu() for k, v in layer_state.items()}
+                            if isinstance(layer_state, dict) else
+                            layer_state.cpu() if layer_state is not None else None),
             "input_ids": input_ids.cpu() if input_ids is not None else None,
+            "replay_config": replay_config,
+            "run_id": run_id,
         }
     torch.save(payload, path)
     return path

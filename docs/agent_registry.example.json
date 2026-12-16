@@ -1,0 +1,24 @@
+{
+  "models": {
+    "v41-flash": {
+      "ref_model": "/models/DeepSeek-V4.1-Flash-1214",
+      "quant_model": "/models/DeepSeek-V4.1-Flash-1214-quant",
+      "dtype": "bfloat16",
+      "devices": "npu:0,1,2,3,4,5,6,7",
+      "ref_devices": "npu:0,1,2,3",
+      "quant_devices": "npu:4,5,6,7",
+      "layers_per_shard": 1,
+      "captures": {
+        "case-01": {
+          "logits": "/captures/prompt_logprobs.json",
+          "request": "/captures/logprob_request.json"
+        }
+      }
+    },
+    "k31-pro": {
+      "quant_model": "/models/Kimi-K3.1-Pro",
+      "devices": "npu:0,1,2,3,4,5,6,7",
+      "dtype": "bfloat16"
+    }
+  }
+}

@@ -392,12 +392,22 @@ def compare_captured_topk(captured_topk, replay: LogitsCollection,
     Full-vocabulary cosine/KL/histogram are intentionally left unavailable;
     this helper only reports metrics supported by the captured candidate set.
     """
-    n = min(len(captured_topk), replay.num_positions)
+    n = len(captured_topk)
+    if n != replay.num_positions or n != len(replay.token_positions):
+        raise ValueError("captured Top-K and replay logits must have one row per position")
     if n <= 0:
         raise ValueError("captured Top-K and replay logits have no common positions")
     vocab = int(replay.logits.shape[1])
     k = max(1, min(int(top_k), vocab))
     positions = list(replay.token_positions[:n])
+    for position, row in zip(positions, captured_topk):
+        if not row or getattr(row[0], "display_only", False):
+            raise ValueError(f"captured Top-K missing rank 1 at replay position {position}")
+        # The loader keeps an observed token outside the measured candidate
+        # prefix for display. Never use it as an extra rank or margin.
+        k = min(k, len(row))
+        while k and getattr(row[k - 1], "display_only", False):
+            k -= 1
     ref_topk: List[List[TokenProb]] = []
     quant_topk: List[List[TokenProb]] = []
     ref_argmax: List[float] = []
@@ -444,8 +454,8 @@ def compare_captured_topk(captured_topk, replay: LogitsCollection,
                 token_str = _clean_token_str(tokenizer.decode([tid]), tid)
             except Exception:
                 token_str = f"#{tid}"
-            cap_prob = token.probability if token is not None else None
-            r_rows.append(TokenProb(tid, token_str, cap_prob, None))
+            if token is not None:
+                r_rows.append(TokenProb(tid, token_str, token.probability, None))
             q_rows.append(TokenProb(tid, token_str, None, q_by_id.get(tid)))
         ref_topk.append(r_rows)
         quant_topk.append(q_rows)

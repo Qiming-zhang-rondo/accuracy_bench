@@ -308,16 +308,20 @@ def is_kimi_k3_checkpoint(model_path: Optional[str]) -> bool:
     if not model_path:
         return False
     normalized_name = os.path.basename(os.path.normpath(model_path)).lower()
-    if "kimi-k3" in normalized_name or "kimi_k3" in normalized_name:
-        return True
+    by_name = "kimi-k3" in normalized_name or "kimi_k3" in normalized_name
     config_path = os.path.join(model_path, "config.json")
     if not os.path.isfile(config_path):
-        return False
+        return by_name
     try:
         with open(config_path, "r", encoding="utf-8") as handle:
             config = json.load(handle)
     except (OSError, ValueError):
         return False
+    from .text_adapters import text_adapter
+    if text_adapter(config):
+        return False  # K3.1 is implemented locally and imports no FLA runtime.
+    if by_name:
+        return True
     candidates: Iterable[object] = (
         config.get("model_type"),
         *(config.get("architectures") or []),

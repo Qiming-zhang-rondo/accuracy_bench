@@ -1,0 +1,6 @@
+# Optional control plane. Install separately from the accelerator runtime.
+fastapi>=0.115,<1
+uvicorn>=0.30,<1
+pydantic>=2.11,<3
+mcp>=1.26,<2
+httpx>=0.28,<1

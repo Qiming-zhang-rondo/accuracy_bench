@@ -176,7 +176,9 @@ def test_glm51_no_bias_matches_pure_sigmoid_topk():
     # sigmoid / softmax 对单个 logit 都是单调变换，因此 top-k 索引必然
     # 相同；区别在归一化后的路由权重，而不是专家选择。
     softmax_scores = torch.nn.functional.softmax(router_logits.float(), dim=-1)
-    softmax_topk, idx_softmax = softmax_scores.topk(8, dim=-1)
+    # Match _reference_route's unsorted top-k contract. For many CPU
+    # implementations the default sorted=True reorders these same experts.
+    softmax_topk, idx_softmax = softmax_scores.topk(8, dim=-1, sorted=False)
     softmax_weights = softmax_topk / softmax_topk.sum(dim=-1, keepdim=True) * 2.5
     assert torch.equal(idx_mine, idx_softmax)
     assert not torch.allclose(w_mine, softmax_weights, atol=1e-6)

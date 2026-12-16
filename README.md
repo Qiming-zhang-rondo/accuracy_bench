@@ -1,12 +1,71 @@
 # acc_bench
 
-量化模型精度对齐工具 — **L1 找坏层 → 定界区分框架/权重 → L2 反事实验证根因算子**。面向 Ascend NPU 量化工程师，从"精度掉了不知道哪层"到"L2 反事实定位根因算子"（8 卡 grouped_dual 典型 ~5min, 依赖 cache hit）。
+面向 Ascend NPU 的量化精度诊断工具。用 **L1** 找到误差从哪里开始放大，用 **L2** 替换子图输出验证哪些干预有效，用 **Boundary** 将部署现场和独立 Transformers 执行结果对齐。恢复率高说明这处干预有效，还需要固定上游输入和路由检验原因。
+
+## Agent 自动调用
+
+通过 [MCP 和 HTTP 接入指南](docs/agent_api.md) 注册本地模型，使用 `serve_agent.py` 启动独立的鉴权服务。Agent 可查询可用模型、预检、提交、查询或取消任务、读取证据摘要。L2 用父任务 ID 绑定已有 L1 输入和真实缓存层。完整报告支持单独下载。控制服务的依赖见 [requirements-agent.txt](requirements-agent.txt)，原来的 CLI 和报告浏览器无需安装。
+
+## 阅读交互报告
+
+在仓库根目录运行 `python3 serve_reports.py`，打开 [参数页](http://127.0.0.1:8765/cli_params_guide.html) 或 [报告工作台](http://127.0.0.1:8765/latest.html)。更新代码后重启已有服务一次，历史页会根据本地归档重建。原先导出的独立 HTML 保持原样。部署时保留 `accuracy_checker/web/`，生成器会把页面资源内嵌到 HTML。
+
+- **从架构图读误差**。按模型配置查看各层注意力类型、专家和已采集测点，播放逐层变化或导出 SVG。图展示逻辑结构，未采集的算子没有运行时测量值。以 Q1 为例，看到 SWA 层有误差还需对照部署侧的缓存精度、scale 算法和 V scale，浮点缓存回放无法单独验证 C8。
+- **从多条输入找共性**。选择同一组模型与量化设置查看逐层热图。开启 `--activation_profile` 后，报告按输入指纹去重，在相同测点和坐标空间统计反复进入前五的离群通道。比较两个方案时要求 Ref 路径和最终 token ID 序列指纹一致。路径本身不能校验权重内容。
+- **从生成过程查分歧**。Boundary 必现模式加 `--sampling_trace_steps 32`，核对 LM Head、模型返回、温度和过滤前后的分数。如果模型配置声明了 `final_logit_softcapping`，报告还会检查模型返回与预期软截断是否相符。部署框架是否也执行了同样处理，需要同位置的现场数据验证。
+
+报告可能包含原始输入、token IDs、模型路径和生成结果。分享前检查内容，历史页还包含其他运行。仅在可信网络开放带删除功能的报告服务。
 
 ## 谁该用
 
-- **量化算法工程师**: 关心根因 → L2 反事实定位 RootSuspect op
-- **部署工程师**: 关心哪层坏 → L1 找 cos_sim 最低层
-- **框架开发**: 关心误差来自量化还是推理框架 → 定界 (反量化 → generate)
+- **量化算法工程师**可检查子图自身误差，安排恢复实验和回归。
+- **部署工程师**可比较首次突降、最大偏差和末层残留，核对最终 token 分布。
+- **框架开发者**可用现场 token IDs 重放，判断采样前是否已经出现跨框架差异。
+
+## 新版诊断能力的覆盖范围
+
+| 能力 | 使用条件 | 主要限制 |
+|---|---|---|
+| 模型结构图、跨运行对比 | 所有生成产品报告的入口按已有配置、输入指纹和归档展示 | 旧报告若缺配置，只能按已采集层展示。注意力类型色条反映配置，柱高显示实测误差 |
+| 激活离群通道 | L1 / full 加 `--activation_profile`，查看实际触发的注意力输入投影、FFN / MoE 入口和 Block 输出 | 模块未执行或多次调用无法还原完整位置时标记缺测。入口激活不等同于每个专家内部激活 |
+| 采样前后分数 | Boundary 必现模式加 `--sampling_trace_steps 8`，跟踪可观测的生成步骤 | 依赖生成路径能捕获 LM Head 和处理器。偶现模式和固定前向没有实际采样步骤 |
+| 现场 ID 重放 | Boundary 偶现模式导入完整词表或 Top-K 采集 | Top-K 数据无法计算全词表 KL。无法仅凭重放判定 C8、通信或部署算子哪个是根因 |
+| 专用模式 | 独立 DSpark 仅有 verifier 样本驱动的 L1。旧版 Kimi K3 官方 ModuleList 有 L2 限制 | 新版能力按模型和入口生效，不能据此推断已适配 TP、增量缓存或所有部署量化格式 |
+
+### DeepSeek-V4.1 Flash 与 Kimi K3.1 Pro
+
+在 HTML 参数页选择对应模型，或让 CLI 根据本地 `config.json` 自动识别。两个版本都使用本地文本主干和按需专家读取。初始验证建议用短文本。
+
+```bash
+python3 run_accuracy_check.py --mode l1 --model_type deepseek_v41 \
+  --ref_model /models/DeepSeek-V4.1-Flash-1214 --quant_model /models/DeepSeek-V4.1-Flash-1214-quant \
+  --ref_devices npu:0,1,2,3 --quant_devices npu:4,5,6,7 --compare_mode grouped_dual \
+  --prefill_parallel pp --layers_per_shard 1 --cache_top_k 3 --activation_profile \
+  --dtype bfloat16 --quant_method dequantize --prompt '你好'
+```
+
+- [DeepSeek-V4.1 Flash / 1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/main/config.json) 使用 `deepseek_v41`。文本主干按层处理 Engram、mHC、滑窗、压缩 KV、索引及候选块复用。依赖本地 tokenizer 文件。结构图只展示主干层。
+- [Kimi-K3.1-Pro](https://huggingface.co/moonshotai/Kimi-K3.1-Pro/blob/main/config.json) 使用 `kimi_k31`。按配置切换 KDA 和 Gated DSA，保留 AttnRes 和 LatentMoE。官方分词器需 `tiktoken`、`tiktoken.model`、`tokenization_kimi.py` 和结构化输入所需的 `encoding_k3.py`。官方 Python 编码器只接受已核对的文件摘要。
+- 两者的 L1 / full 使用 `grouped_dual`、PP 和 `dequantize`。L2 需要新版 L1 保存的层入口状态。仅支持无 padding 的纯文本。Boundary 支持原始 ID 定点重放和生成。生成为保证跨层状态一致，关闭增量 KV cache 并逐步重算完整前缀，长生成较慢。当前未覆盖多模态、草稿模型、专用 TP 或部署缓存量化。
+- 已验证官方配置、权重索引、分词器、CPU 小模型和部分实际权重。整包 NPU 性能、客户转换包和部署 logits 对齐需要另行实测。
+
+## IQuest-Q1 主模型
+
+选择 HTML 参数页的 **IQuest-Q1**，或使用 `--model_type iquest_q1`。Ref 指向包含 `config.json` 和 tokenizer 的主模型目录，Quant 指向同一架构的量化目录。工具根据 [官方配置](https://huggingface.co/IQuestLab/IQuest-Q1/blob/main/config.json) 和 [官方推理实现](https://github.com/IQuestLab/vllm-iquest-q1) 在 PyTorch 中执行 88 个 decoder block，包含全局／滑窗 GQA、逐头 Q/K norm、partial RoPE、attention sink、稠密首层及后续 MoE。
+
+```bash
+python3 run_accuracy_check.py --mode l1 --model_type iquest_q1 \
+  --ref_model /path/to/IQuest-Q1 --quant_model /path/to/IQuest-Q1-quant \
+  --compare_mode grouped_dual --ref_devices npu:0,1,2,3 --quant_devices npu:4,5,6,7 \
+  --layers_per_shard 1 --cache_top_k 3 --dtype bfloat16 --quant_method dequantize \
+  --activation_quant --activation_quant_type AUTO --prompt '你好'
+```
+
+- **L1 / full** 使用 PP。上例按实际路由读取专家。已验证官方 `mlp.experts.fc/proj` 和 msModelSlim 融合 `routed_experts.w13_weight/w2_weight`，包括小模型的动态 INT8 和 MXFP8 权重。开启激活 QDQ 后按量化描述处理 Linear 和流式专家投影。
+- **L2** 复用相同模型和输入的 L1 缓存。稠密层检查 attention、MLP，MoE 层还可检查 router 和专家聚合输出、比较路由选择。L2 的单层重放使用反量化权重；`--activation_quant` 控制 L1 的激活伪量化。
+- **Boundary** 支持主模型生成及 captured token IDs / positions 的 logits 重放。生成采用浮点 KV cache。偶现模式保留完整输入前缀，只对采集位置计算词表 logits。若部署端开启 A8、C8 或 MTP，解释定界结果时需计入这些额外变量。本次范围为主模型 PP，独立 `mtp/` 草稿、C8 仿真与 IQuest 专用 TP 尚未接入。
+
+验证覆盖 CPU 小尺寸模型的分片加载、逐层诊断、生成和重放，以及官方完整模型的索引键名核对。320B 完整权重的 A3 实机精度和耗时待验证。
 
 ## Qwen3.8-Flash-Next 文本适配
 
@@ -125,6 +184,27 @@ W4A4_DYNAMIC 在 NPU 上默认通过 `torch_npu.npu_dynamic_quant(..., dst_type=
 
 Chat/Instruct 模型建议使用 `--messages '[{"role":"user","content":"你好"}]'`，工具会调用 tokenizer 的 `apply_chat_template(..., add_generation_prompt=True)`；裸 `--prompt` 不会自动补 chat template。报告会记录输入方式，Prompt prefill 的最后一个 position 才是首个 Decode Token。L1 logits 对短 prompt（≤1024）默认显示全部 position；长 prompt 为避免全词表投影占满内存默认只采集最后 32 个，可用 `--logits_max_positions 0` 取消上限。
 
+## 回放层间误差和采样过程
+
+在 `cli_params_guide.html` 中选择对应开关，也可在原命令后追加参数。两项采集默认关闭，旧 L1 报告重新生成后可回放已有的逐层指标，未采集的激活与采样分数需要重新运行。
+
+| 问题 | 模式与参数 | 报告位置 |
+| --- | --- | --- |
+| 从哪一层开始偏离，尖峰集中在哪些通道 | L1 / full 加 `--activation_profile` | 层间误差回放，可播放、点选层、按命中率跳转、切换热图色标 |
+| LM Head 到温度缩放前的分数有没有变化 | Boundary 必现加 `--sampling_trace_steps 32` | 采样链路回放，选择 Ref / Quant、运行编号和实际生成 token |
+
+**激活诊断**在同一次前向中记录 Block 输出、可观测的注意力查询或融合投影输入、FFN / MoE 模块入口。投影输入在激活伪量化 hook 之前采集。`--activation_quant` 仍独立控制是否做激活伪量化。统计按 token 分块，报告只保存摘要和最多 16 × 48 格的最大绝对值热图。Ref 与 Quant 分别使用各自原生坐标，旋转后不能直接对比同一通道号。
+
+筛查条件为 `|x| > 6 × RMS(当前 token)`。同一通道命中至少 2 次且占比达到 20% 时提示高频。峰值比则以整个测点的 RMS 为分母。两个指标用于选择验证实验，均不能直接判定根因。
+
+- 固定投影输入通道在多条样本中反复出现尖峰时，可在该分支试 SmoothQuant，保留原有残差输入。
+- 多层残差尖峰在归一化后仍影响量化时，可在支持等价旋转的模型上验证 QuaRot，对照反旋后的误差和最终 logits。
+- 评估 AWQ / SSZ 前先固定输入和 MoE 路由，关闭激活伪量化，确认权重误差仍显著，并检查权重量化器与目标格式是否兼容。
+
+**采样追踪**仅用于 Transformers 必现生成。每次跟踪前 1–256 步，0 关闭，不改变生成长度或重新抽样。按全词表 FP32 快照比较 LM Head、模型返回和温度缩放前的分数，记录变化项数、最大差值、变化示例、温度缩放后与处理链末端的 Top-5，以及实际选中 token 的分数和概率。各阶段概率由 CPU softmax 计算，贪心生成仍按最大分数选词。没有温度算子时对比首个采样过滤器前的分数，连过滤器也没有时取处理链末端。未观测到的阶段会标明。L1 的 prefill 和偶现模式的固定 token 回放都不执行采样。
+
+追踪会增加设备到 CPU 的同步和统计开销，建议先看 1–32 步。`boundary_runs.jsonl` 按运行归档全部采集摘要，HTML 和 `report_data.json` 每侧最多内嵌 8 次、合计不超过 256 步，优先保留检测命中的整次运行。
+
 ## 定界使用实例
 
 定界回答的是“坏输出来自量化权重，还是来自部署框架”。`--quant_model` 运行 Transformers 反量化基线；提供 `--ref_model` 后还会增加参考基线。参考 checkpoint 可以是 BF16/FP16，也可以是配置声明的原生 FP8：工具会先按 E4M3 + block scale 解码到 `--dtype`（A3 默认 BF16），不会要求 NPU 直接执行 native FP8。
@@ -238,7 +318,7 @@ python3 serve_reports.py --host 0.0.0.0 --port 8765
 
 ## 支持范围
 
-- **模型**: GLM-5.1/5.2 / **DeepSeek-V4** / Qwen3 / Qwen3MoE / Qwen3VL / Qwen3.5 MoE / **Qwen3.6** / **Kimi K3** / **DeepSpec、Speculators DSpark standalone draft（专用 L1）**
+- **模型**: GLM-5.1/5.2 / **DeepSeek-V4 / V4.1 Flash** / IQuest-Q1 / Qwen3.8 Flash Next / Qwen3 / Qwen3MoE / Qwen3VL / Qwen3.5 MoE / **Qwen3.6** / **Kimi K3 / K3.1 Pro** / **DeepSpec、Speculators DSpark standalone draft（专用 L1）**
   > DeepSeek-V4 使用 Transformers 官方实现（建议 `transformers>=5.12.0`）。L1 支持 4 路 mHC、HCA/CSA、hash/top-k MoE、packed experts 与最终 `hc_head`；L2 cache 会保存 hash routing 所需的 input ids；boundary 对 W4/W8 packed experts 使用紧凑权重常驻/流式反量化。超过 8192 token 时默认启用 memory-bounded indexer/attention，避免构造完整 query×compressed-KV 矩阵。可用 `ACC_DEEPSEEK_V4_BLOCKWISE_THRESHOLD`、`ACC_DEEPSEEK_V4_QUERY_BLOCK`、`ACC_DEEPSEEK_V4_KEY_BLOCK` 调整。
   > Kimi K3 已支持 text backbone 的 KDA/MLA、Stable LatentMoE、AttnRes、SiTU 和嵌套 MXFP4 配置。`--kimi_kda_backend auto` 在 Ascend 上会在加载 remote code 前安装纯 PyTorch import shim，并使用原生 PyTorch/NPU 短卷积、gated RMSNorm 和 KDA recurrence；该路径不要求安装 `fla-core`，也不会进入 CANN 8.5.1 无法编译的 FLA Triton 路径。确认环境内核兼容后可显式选 `chunk` 或 `fused_recurrent`。
   > Kimi K3 官方 896-expert `ModuleList` 必须用 `--compare_mode grouped_dual` 跑 L1。该模式在骨架构造阶段每层只保留一个无权重 expert 占位，仅流式读取 router 实际命中的专家；量化权重默认以压缩形态传到目标设备后再反量化。非当前 shard 的 attention/router/shared expert 保持 meta，不会先全量加载到 CPU/NPU 再卸载。若目标运行时缺少反量化所需算子，可临时设置 `ACC_STREAM_DEQUANT_DEVICE=cpu` 回退到 CPU 反量化；对于不支持 native FP8 的 NPU，MXFP8 routed expert 会先在 CPU 将 FP8 payload 无拷贝重解释为 uint8，再把原始字节传到 NPU 查表解码并执行矩阵计算；若该 raw-byte 路径也不受运行时支持，才自动退回 CPU 解码后传回 BF16。MoE 层 L2 暂不物化全部专家，会明确拒绝并提示使用流式 replay/内部 packed 模型。

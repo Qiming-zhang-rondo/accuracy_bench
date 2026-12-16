@@ -193,6 +193,32 @@ def has_indexed_routed_experts(layer: nn.Module) -> bool:
     return bool(moe is not None and isinstance(_safe_getattr(moe, "experts"), nn.ModuleList))
 
 
+def is_iquest_q1_layer(layer: nn.Module) -> bool:
+    return type(layer).__name__ == "IQuestQ1DecoderLayer"
+
+
+def validate_iquest_pair_configs(ref, quant):
+    if "iquest_q1" not in (getattr(ref, "model_type", None), getattr(quant, "model_type", None)):
+        return
+    fields = (
+        "model_type", "num_hidden_layers", "hidden_size", "vocab_size", "num_attention_heads",
+        "num_key_value_heads", "head_dim", "rotary_dim", "rope_theta", "swa_rope_theta",
+        "no_rope_layers", "layer_types", "sliding_window", "use_sliding_window",
+        "enable_sink_attention", "softmax_scale",
+        "mlp_only_layers", "dense_intermediate_size", "intermediate_size", "hidden_act",
+        "num_experts", "num_experts_per_tok", "rms_norm_eps", "embed_scale", "logit_scale",
+        "attn_out_scale", "ffn_out_scale", "first_layer_attn_out_scale", "first_layer_ffn_out_scale",
+        "enable_lm_head_fp32", "moe_router_dtype",
+    )
+    defaults = {"hidden_act": "silu", "embed_scale": 1.0, "logit_scale": 1.0,
+                "moe_router_dtype": "fp32", "use_sliding_window": True}
+    for name in fields:
+        left = getattr(ref, name, defaults.get(name))
+        right = getattr(quant, name, defaults.get(name))
+        if left != right:
+            raise ValueError(f"IQuest-Q1 ref/quant config mismatch for {name}: {left!r} vs {right!r}")
+
+
 def build_replay_attention_mask(
     layer: nn.Module,
     hidden_states: torch.Tensor,
@@ -203,6 +229,9 @@ def build_replay_attention_mask(
     Kimi MLA and Qwen3.6 full-attention layers consume it directly.  Keeping
     this helper structural avoids changing legacy GLM replay behavior.
     """
+    if is_iquest_q1_layer(layer):
+        # The reference attention builds its own layer-specific FA/SWA mask.
+        return None
     attn = _safe_getattr(layer, "self_attn")
     if attn is None:
         return None
@@ -212,6 +241,8 @@ def build_replay_attention_mask(
         and _safe_getattr(attn, "q_proj") is not None
         and _safe_getattr(attn, "q_a_proj") is None
     )
+    if type(layer).__name__ == "KimiK31DecoderLayer":
+        return None  # Decoder constructs the exact mask for each query tile.
     if not (is_kimi_k3_layer(layer) or is_qwen_full_attention):
         return None
 

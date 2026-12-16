@@ -141,6 +141,7 @@ def _build_l1_layer_item(r, delta_map, first_bad_name, min_cos_name) -> L1LayerD
         drop_percent=_safe_float(di.drop_percent) if di else None,
         is_first_divergence=(name == first_bad_name) if first_bad_name else False,
         is_max_error=(name == min_cos_name) if min_cos_name else False,
+        activation_profile=getattr(r, "activation_profile", None),
     )
 
 
@@ -371,6 +372,33 @@ def _coerce_inference_compare(obj) -> Optional[InferenceCompareData]:
     return None
 
 
+def _sampling_traces(runs):
+    """Bound embedded history size. Keep the representative bad run first on each side.
+
+    All captured steps for every run remain in boundary_runs.jsonl. Never
+    splice different runs or truncate the steps within a selected run.
+    """
+    selected, count = [], 0
+    for kind in ("quant", "ref"):
+        traced = [r for r in runs if r.get("model_kind", "quant") == kind
+                  and isinstance(r.get("sampling_trace"), dict)]
+        count += len(traced)
+        traced.sort(key=lambda r: (r.get("detect") or {}).get("reproduced") is not True)
+        remaining = 256
+        for run in traced[:8]:
+            trace = run["sampling_trace"]
+            size = len(trace.get("steps") or [])
+            if size > remaining:
+                break
+            selected.append({
+                "model_kind": kind, "run_index": run.get("run_index"),
+                "badcase": (run.get("detect") or {}).get("reproduced"),
+                "output_tokens": run.get("output_tokens"), "trace": trace,
+            })
+            remaining -= size
+    return selected, count
+
+
 def assemble_report(
     l1_report=None,
     l2_results=None,
@@ -391,6 +419,7 @@ def assemble_report(
     activation_quant_backend: str = "",
     activation_quant_group_size: Optional[int] = None,
     run_mode: str = "",
+    model_evidence: Optional[Dict[str, Any]] = None,
 ) -> ReportData:
     """从各模块收集结果, 组装成统一 ReportData JSON。
 
@@ -405,6 +434,7 @@ def assemble_report(
 
     # --- boundary ---
     boundary_verdict, bnd_prompt = _classify_boundary(boundary_result or [])
+    traces, trace_count = _sampling_traces(boundary_result or [])
     use_prompt = prompt or bnd_prompt or ""
 
     # --- overview ---
@@ -439,6 +469,11 @@ def assemble_report(
             resolved_aq_enabled = True
         elif resolved_scope == "weight_only":
             resolved_aq_enabled = False
+    execution = (model_evidence or {}).get("execution") or {}
+    if run_mode == "l2" and execution.get("l2_activation_replay") == "mixed":
+        # Do not advertise the first layer's QDQ settings as the entire replay.
+        resolved_scope = "unknown"
+        resolved_aq_enabled = None
     resolved_quant_method = quant_method or (
         getattr(l1_report, "quant_method", "") if l1_report is not None else ""
     )
@@ -500,6 +535,8 @@ def assemble_report(
         l1_layers, l2_layers, boundary_verdict, first_div_idx,
         logits is not None, inference_compare is not None,
     )
+    if execution.get("l0_status") == INVALID_RUN:
+        status = INVALID_RUN
 
     return ReportData(
         overview=overview,
@@ -509,6 +546,9 @@ def assemble_report(
         inference_compare=inference_compare,
         run_status=status,
         run_mode=str(run_mode or "").lower(),
+        sampling_traces=traces,
+        sampling_trace_count=trace_count,
+        model_evidence=model_evidence or {},
     )
 
 

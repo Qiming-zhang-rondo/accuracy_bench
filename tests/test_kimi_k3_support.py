@@ -487,6 +487,8 @@ def test_streaming_chunk_sync_reuses_allocator_cache_by_default(
     monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
     monkeypatch.delenv("ACC_STREAM_EMPTY_CACHE", raising=False)
 
+    ShardedBlockComparator._sync_chunk_device("cpu")
+    fake_npu.synchronize.assert_not_called()
     ShardedBlockComparator._sync_chunk_device("npu:3")
 
     fake_npu.synchronize.assert_called_once_with("npu:3")

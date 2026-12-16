@@ -8,6 +8,7 @@ template-rendered by the historical behavior.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Dict, List, Optional
 
 
@@ -59,6 +60,8 @@ def _is_deepseek_v4_tokenizer(tokenizer) -> bool:
         ),
     ]
     text = " ".join(str(value).lower() for value in candidates)
+    if re.search(r"deepseek[-_ ]?v4[._-]?1(?:$|[^a-z0-9])", text):
+        return False  # V4.1 has different control tokens and reasoning headers.
     return "deepseek_v4" in text or "deepseek-v4" in text or "deepseekv4" in text
 
 
@@ -143,6 +146,12 @@ def _tokenize_rendered(tokenizer, rendered: str):
 def _apply_chat_template(tokenizer, messages: List[Dict[str, Any]],
                          request_tools=None, thinking: str = "chat"):
     """Render text and ids, tolerating older tokenizers without enable_thinking."""
+    if getattr(tokenizer, "_acc_text_adapter", None) in ("deepseek_v41", "kimi_k31"):
+        from .adapter_tokenizer import render_adapter_messages
+        rendered, tokenized = render_adapter_messages(tokenizer, messages, request_tools, thinking)
+        if tokenizer._acc_text_adapter == "kimi_k31":
+            tokenizer._acc_thinking_open = rendered.endswith("<|open|>think<|sep|>")
+        return rendered, _extract_input_ids(tokenized)
     kwargs = _template_kwargs(messages, request_tools, thinking)
     try:
         rendered = tokenizer.apply_chat_template(
@@ -222,6 +231,8 @@ def resolve_model_input(
         )
     else:
         rendered_text = text
+        if getattr(tokenizer, "_acc_text_adapter", None) == "kimi_k31":
+            tokenizer._acc_thinking_open = text.endswith("<|open|>think<|sep|>")
         encoded = tokenizer(text, return_tensors="pt")
         input_ids = _extract_input_ids(encoded)
     return {

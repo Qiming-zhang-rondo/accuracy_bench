@@ -1,0 +1,48 @@
+<div class="layout">
+  <aside class="sidebar" id="archive" hidden>
+    <div class="sidebar-brand"><span class="ab-symbol"></span><span>Accuracy Bench<small>量化精度诊断</small></span></div>
+    <div class="archive-search"><input type="search" id="search-runs" aria-label="搜索历史报告" placeholder="搜索历史报告"><select id="filter-mode" aria-label="筛选报告模式"><option value="">全部模式</option></select></div>
+    <h2>历史报告 <span id="archive-total"></span><span class="sidebar-delete-hint">右键删除</span></h2>
+    <div id="sidebar-list"></div>
+  </aside>
+  <main class="main-area"><div class="wrap">
+    <header class="mast">
+      <div class="mast-row"><div class="wordmark"><span class="ab-symbol"></span>Accuracy Bench</div>
+        <div class="trail"><span id="mode-badge"></span><span id="run-ts"></span></div>
+        <div class="mast-actions">
+          <button id="copy-summary">复制诊断摘要</button><button id="print-report" aria-label="打印或保存为 PDF" title="打印或保存为 PDF">打印</button>
+        </div>
+      </div>
+      <h1 id="run-title">精度对齐报告</h1>
+      <div id="run-context"></div>
+    </header>
+    <nav class="nav" aria-label="报告导航">
+      <a href="#overview-section" data-target="overview-section">诊断概览</a>
+      <a href="#architecture-section" data-target="architecture-section">模型架构</a>
+      <a href="#compare-section" data-target="compare-section">跨运行对照</a>
+      <a href="#l1-section" data-target="l1-section">L1 逐层</a>
+      <a href="#l2-section" data-target="l2-section">L2 子图</a>
+      <a href="#logits-section" data-target="logits-section">Logits</a>
+      <a href="#badcase-section" data-target="badcase-section">生成对比</a>
+      <a href="#evidence-section" data-target="evidence-section">运行证据</a>
+    </nav>
+    <section id="overview-section" aria-label="诊断概览"><div id="overview"></div></section>
+    <section id="architecture-section"><div id="architecture"></div></section>
+    <section id="compare-section"><div id="run-comparison"></div></section>
+    <section id="l1-section"><h2>逐层误差与激活</h2>
+      <p class="sec-desc">每个 Block 输出的 hidden state 包含上游累计误差。先看相邻层的变化，再用 L2 固定输入验证。</p>
+      <div id="l1"></div><div id="l1legend"></div><div id="layer-flow"></div><div id="l1table" style="margin-top:12px"></div>
+    </section>
+    <section id="l2-section"><h2>子图干预与误差恢复</h2>
+      <p class="sec-desc">恢复率表示替换后本层相对 L2 的降幅。绿框为有效干预边界，红框为待复核的候选算子。各项独立替换，恢复率不可相加。</p>
+      <div id="l2"></div>
+    </section>
+    <section id="logits-section"><h2>Logits 分布与候选词</h2><p class="sec-desc"></p><div id="logits"></div></section>
+    <section id="badcase-section"><h2>生成输出对比</h2><p class="sec-desc">先检查两侧前缀首次不同的位置。后续每步可能使用不同的输入和 KV 缓存。</p><div id="badcase"></div></section>
+    <section id="evidence-section"><h2>运行证据与覆盖范围</h2><div id="evidence"></div></section>
+    <footer>Accuracy Bench <span>精度对齐报告</span></footer>
+  </div></main>
+</div>
+<div id="helpModal" class="modal-ov" role="dialog" aria-modal="true" aria-hidden="true" aria-label="指标说明">
+  <div class="modal"><button type="button" class="close" aria-label="关闭指标说明" onclick="__closeModal()">✕</button><div id="helpBody"></div></div>
+</div>

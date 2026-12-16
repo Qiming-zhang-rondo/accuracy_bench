@@ -68,7 +68,7 @@ def parse_devices(device_str: str) -> List[str]:
         d = d.strip()
         if not d:
             continue
-        if d.startswith("npu:") or d.startswith("cuda:"):
+        if d == "cpu" or d.startswith(("npu:", "cuda:")):
             devices.append(d)
         else:
             devices.append(f"npu:{d}")
@@ -124,6 +124,9 @@ def load_prompt_file(path: str) -> Tuple[List[List[Dict]], Optional[List]]:
 
 def decode_output(tokenizer, new_tokens) -> Dict[str, Any]:
     """解码生成 token，分离思维链和正文"""
+    if getattr(tokenizer, "_acc_text_adapter", None) == "kimi_k31":
+        from .adapter_tokenizer import decode_kimi_output
+        return decode_kimi_output(tokenizer, new_tokens)
     raw_text = tokenizer.decode(new_tokens, skip_special_tokens=False)
     think_end = raw_text.find("</think>")
     if think_end != -1:
@@ -835,10 +838,12 @@ def _prepare_expert_placeholders(model: nn.Module) -> Dict[str, tuple]:
         {param_name: original_shape} — 用于后续流式 forward 的信息
     """
     original_shapes = {}
+    iquest = getattr(getattr(model, "config", None), "model_type", "") == "iquest_q1"
     for name, param in list(model.named_parameters()):
         is_3d_expert = param.dim() == 3 and (
             'experts.gate_up_proj' in name or
             ('experts.down_proj' in name and 'shared_expert' not in name)
+            or (iquest and name.endswith(('.mlp.experts.fc', '.mlp.experts.proj')))
         )
         if not is_3d_expert:
             continue
@@ -1422,6 +1427,11 @@ def _hf_load_tokenizer(model_path: str, verbose: bool):
     """[1/6] 加载 tokenizer，处理 GLM-5 TokenizersBackend 回退"""
     if verbose:
         logger.info("[1/6] 加载 tokenizer...")
+    from .model_loader import _read_raw_model_config
+    from .text_adapters import text_adapter
+    if text_adapter(_read_raw_model_config(model_path)):
+        from .adapter_tokenizer import load_text_tokenizer
+        return load_text_tokenizer(model_path)
     from transformers import AutoTokenizer
     try:
         tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
@@ -1496,7 +1506,8 @@ def _hf_create_skeleton(model_path: str, torch_dtype: torch.dtype,
     is_quant = is_quantized_model(model_path)
     has_3d_experts, use_streaming = _hf_detect_streaming_mode(model, model_path, is_quant)
     from .qwen4_exp import is_qwen4
-    if is_qwen4(model.config):
+    indexed_experts = is_qwen4(model.config) or getattr(model.config, "model_type", None) == "iquest_q1"
+    if indexed_experts:
         use_streaming = True
 
     if use_streaming:
@@ -1506,9 +1517,9 @@ def _hf_create_skeleton(model_path: str, torch_dtype: torch.dtype,
         if verbose:
             logger.info(f"  替换 {len(expert_shapes)} 个 3D expert 参数为 placeholder")
 
-    if is_qwen4(model.config):
-        # Only ordinary text weights and tiny expert placeholders are allocated;
-        # the PLE mmap table deliberately has no parameter to materialize.
+    if indexed_experts:
+        # Indexed checkpoints keep the full expert tables on disk, including
+        # BF16 reference checkpoints. Only placeholders may be materialized.
         model.to_empty(device="cpu")
 
     return model, is_quant, use_streaming
@@ -1633,7 +1644,7 @@ def _hf_load_weights(model: nn.Module, model_path: str, torch_dtype: torch.dtype
 
     t0 = time.time()
     from .qwen4_exp import is_qwen4, load_boundary_weights
-    if is_qwen4(model.config):
+    if is_qwen4(model.config) or getattr(model.config, "model_type", None) == "iquest_q1":
         load_boundary_weights(model, model_path, torch_dtype, expert_chunk_size)
     elif is_quant:
         _hf_load_quant_weights(model, model_path, torch_dtype, device_list,
@@ -1732,8 +1743,10 @@ def _hf_generate_conversation_batch(model, tokenizer, messages, request_tools, t
                                     max_new_tokens, first_device, conv_idx, batch_size,
                                     run_offset, chat_template_mode="auto",
                                     generation_config=None,
-                                    print_full_output=False):
+                                    print_full_output=False, sampling_trace_steps=0):
     from .input_resolver import resolve_model_input
+    from .model_evidence import input_evidence
+    from .sampling_trace import trace_sampling
 
     raw_prompt = (len(messages) == 1 and messages[0].get("_raw_prompt") is True)
     if raw_prompt:
@@ -1749,6 +1762,7 @@ def _hf_generate_conversation_batch(model, tokenizer, messages, request_tools, t
             chat_template_mode=chat_template_mode,
         )
     text = resolved["rendered_text"]
+    identity = input_evidence(resolved["input_ids"], "text" if raw_prompt else "messages", chat_template_mode)
     input_ids = resolved["input_ids"].to(first_device)
     batched_ids = input_ids.repeat(batch_size, 1)
     attention_mask = torch.ones_like(input_ids).repeat(batch_size, 1)
@@ -1774,12 +1788,15 @@ def _hf_generate_conversation_batch(model, tokenizer, messages, request_tools, t
         from transformers import LogitsProcessorList
         from .generation_progress import GenerationProgressProcessor
         progress = GenerationProgressProcessor(input_ids.shape[1], logger=logger)
-        output = model.generate(batched_ids, attention_mask=attention_mask,
-                                max_new_tokens=max_new_tokens,
-                                use_cache=True, return_dict_in_generate=True,
-                                logits_processor=LogitsProcessorList([progress]),
-                                **sampling_kwargs)
+        with trace_sampling(model, tokenizer, sampling_trace_steps, batch_size) as trace:
+            output = model.generate(batched_ids, attention_mask=attention_mask,
+                                    max_new_tokens=max_new_tokens,
+                                    use_cache=not getattr(model, "_acc_full_prefix", False),
+                                    return_dict_in_generate=True,
+                                    logits_processor=LogitsProcessorList([progress]),
+                                    **sampling_kwargs)
         gen_time = time.time() - t0
+        traces = trace.results(output.sequences) if trace is not None else None
 
     results = []
     for batch_idx in range(batch_size):
@@ -1799,9 +1816,11 @@ def _hf_generate_conversation_batch(model, tokenizer, messages, request_tools, t
             "run_index": run_index, "batch_index": batch_idx, "messages": messages,
             "generated": decoded["answer"], "thinking": decoded["thinking"],
             "raw_text": decoded["raw_text"], "input_tokens": input_ids.shape[1],
+            "input_evidence": identity,
             "output_tokens": len(new_tokens), "batch_time": gen_time, "time": gen_time,
             "thinking_truncated": decoded["thinking_truncated"],
             "generation_config": {**sampling_kwargs, "seed": seed},
+            **({"sampling_trace": traces[batch_idx]} if traces is not None else {}),
         })
     return results
 
@@ -1813,7 +1832,8 @@ def _hf_run_generation(model, tokenizer, prompt_file, thinking, max_new_tokens,
                        conversations_override=None, request_tools_override=None,
                        chat_template_mode: str = "auto",
                        generation_config=None,
-                       print_full_output: bool = False):
+                       print_full_output: bool = False,
+                       sampling_trace_steps: int = 0):
     if verbose:
         logger.info("\n[6/6] 推理测试...")
     if conversations_override is not None:
@@ -1838,7 +1858,7 @@ def _hf_run_generation(model, tokenizer, prompt_file, thinking, max_new_tokens,
                 model, tokenizer, messages, request_tools, thinking,
                 max_new_tokens, first_device, i, batch_size, completed,
                 chat_template_mode, generation_config,
-                print_full_output,
+                print_full_output, sampling_trace_steps,
             )
             results.extend(batch_results)
             completed += batch_size
@@ -1885,16 +1905,26 @@ def _hf_replay_logits(model, input_ids, positions, first_device, verbose=True,
             "  [intermittent replay] direct input_ids forward: S=%d, positions=%s",
             ids.shape[1], pos if len(pos) <= 12 else f"{pos[:6]}...{pos[-3:]}",
         )
+    iquest = getattr(getattr(model, "config", None), "model_type", None) == "iquest_q1"
+    sparse_projection = iquest or getattr(model, "_acc_full_prefix", False)
     with torch.no_grad():
-        try:
+        if sparse_projection:
+            # Project only the recorded rows into the 160K vocabulary. Keep
+            # their supplied order even for sparse or nonmonotonic captures.
             output = model(ids, attention_mask=attention_mask,
-                           use_cache=False, return_dict=True)
-        except TypeError:
-            output = model(ids, attention_mask=attention_mask, use_cache=False)
+                           use_cache=False, return_dict=True, logits_to_keep=(
+                               pos if iquest else torch.tensor(pos, device=ids.device)))
+        else:
+            try:
+                output = model(ids, attention_mask=attention_mask,
+                               use_cache=False, return_dict=True)
+            except TypeError:
+                output = model(ids, attention_mask=attention_mask, use_cache=False)
     logits = output.logits if hasattr(output, "logits") else output[0]
     if logits is None or logits.dim() != 3:
         raise RuntimeError("Transformers replay did not return [B,S,V] vocabulary logits")
-    selected = logits[0, pos, :].detach().to("cpu", dtype=torch.float32)
+    rows = logits[0] if sparse_projection else logits[0, pos, :]
+    selected = rows.detach().to("cpu", dtype=torch.float32)
     return LogitsCollection(
         token_positions=pos,
         logits=selected,
@@ -1967,6 +1997,7 @@ def hf_inference_check(
     replay_input_ids=None,
     replay_positions=None,
     replay_attention_mask=None,
+    sampling_trace_steps: int = 0,
 ) -> Any:
     """
     通用 HF 推理检查入口。
@@ -1990,15 +2021,76 @@ def hf_inference_check(
     Returns:
         结果列表
     """
-    dtype_map = {"bfloat16": torch.bfloat16, "float16": torch.float16}
+    from .sampling_trace import validate_trace_steps
+    validate_trace_steps(sampling_trace_steps)
+    if replay_input_ids is not None and sampling_trace_steps:
+        raise ValueError("captured replay 不执行采样，无法启用 sampling_trace_steps")
+    dtype_map = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
     torch_dtype = dtype_map[dtype]
     if num_runs < 1 or concurrency < 1:
         raise ValueError("num_runs 和 concurrency 必须为正整数")
     device_list = parse_devices(devices)
 
     from .qwen4_exp import check_parallel_mode
+    from .model_loader import _read_raw_model_config
+    if (str(prefill_parallel).lower() == "tp"
+            and _read_raw_model_config(model_path).get("model_type") == "iquest_q1"):
+        raise ValueError("IQuest-Q1 Boundary supports --prefill_parallel pp")
     check_parallel_mode(model_path, prefill_parallel, [device_list])
+    from .text_adapters import load_text_backbone, text_adapter, NAMES
+    adapter = text_adapter(_read_raw_model_config(model_path))
+    if adapter:
+        if prefill_parallel != "pp":
+            raise ValueError(f"{NAMES[adapter]} Boundary supports PP only")
+        logger.info("  %s · 文本主干 PP，按需读取专家，逐步重算前缀，use_cache=False", NAMES[adapter])
+        tokenizer = None if replay_input_ids is not None else _hf_load_tokenizer(model_path, verbose)
+        model = load_text_backbone(model_path, torch_dtype, device_list, expert_chunk_size, verbose)
+    else:
+        model, tokenizer = _load_standard_hf_backbone(
+            model_path, device_list, dtype, torch_dtype, use_cpu_dequant, verbose, expert_chunk_size,
+            prefill_parallel, glm_attn_query_block, glm_attn_selected_block,
+            deepseek_v4_query_block, deepseek_v4_key_block,
+        )
+    first_device = device_list[0]
 
+    if replay_input_ids is not None:
+        if replay_positions is None:
+            raise ValueError("replay_positions is required with replay_input_ids")
+        return _hf_replay_logits(
+            model, replay_input_ids, replay_positions, first_device, verbose=verbose,
+            attention_mask=replay_attention_mask,
+        )
+
+    # ---- Step 6: 推理 ----
+    results = _hf_run_generation(
+        model, tokenizer, prompt_file, thinking, max_new_tokens, first_device,
+        verbose, num_runs=num_runs, concurrency=concurrency,
+        stop_predicate=stop_predicate, conversations_override=conversations,
+        request_tools_override=request_tools,
+        chat_template_mode=chat_template_mode,
+        generation_config=generation_config,
+        print_full_output=print_full_output,
+        sampling_trace_steps=sampling_trace_steps,
+    )
+
+    # PPL
+    _hf_run_ppl(model, tokenizer, first_device, skip_ppl)
+
+    # 总结
+    _hf_log_summary(results)
+
+    if noquit:
+        _interactive_loop(model, tokenizer, first_device, device_list,
+                          thinking, max_new_tokens, verbose)
+
+    return results
+
+
+def _load_standard_hf_backbone(
+    model_path, device_list, dtype, torch_dtype, use_cpu_dequant, verbose, expert_chunk_size,
+    prefill_parallel, glm_attn_query_block, glm_attn_selected_block,
+    deepseek_v4_query_block, deepseek_v4_key_block,
+):
     # Install the GLM DSA long-prefill runtime before model construction.  In
     # TP mode keeps the PP-sharded model layers on their owning cards while
     # dispatching bounded query blocks across the configured device group.
@@ -2055,38 +2147,7 @@ def hf_inference_check(
     _hf_verify_model_loaded(model, verbose)
 
     model.eval()
-    first_device = device_list[0]
-
-    if replay_input_ids is not None:
-        if replay_positions is None:
-            raise ValueError("replay_positions is required with replay_input_ids")
-        return _hf_replay_logits(
-            model, replay_input_ids, replay_positions, first_device, verbose=verbose,
-            attention_mask=replay_attention_mask,
-        )
-
-    # ---- Step 6: 推理 ----
-    results = _hf_run_generation(
-        model, tokenizer, prompt_file, thinking, max_new_tokens, first_device,
-        verbose, num_runs=num_runs, concurrency=concurrency,
-        stop_predicate=stop_predicate, conversations_override=conversations,
-        request_tools_override=request_tools,
-        chat_template_mode=chat_template_mode,
-        generation_config=generation_config,
-        print_full_output=print_full_output,
-    )
-
-    # PPL
-    _hf_run_ppl(model, tokenizer, first_device, skip_ppl)
-
-    # 总结
-    _hf_log_summary(results)
-
-    if noquit:
-        _interactive_loop(model, tokenizer, first_device, device_list,
-                          thinking, max_new_tokens, verbose)
-
-    return results
+    return model, tokenizer
 
 
 def _interactive_load_conversations(user_input: str):
@@ -2135,7 +2196,7 @@ def _interactive_generate_one(model, tokenizer, first_device,
             input_ids,
             max_new_tokens=max_new_tokens,
             do_sample=False,
-            use_cache=True,
+            use_cache=not getattr(model, "_acc_full_prefix", False),
         )
         gen_time = time.time() - t0
 

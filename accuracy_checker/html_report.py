@@ -27,6 +27,10 @@ import shutil
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from .report_flow import FLOW_CSS, FLOW_JS
+from .diagnostic_insights import build_diagnostic_insights
+from pathlib import Path
+
 
 logger = logging.getLogger(__name__)
 
@@ -400,7 +404,7 @@ _COL_BORDER = "#e2e8f0"
 _COL_INK = "#0f172a"
 _COL_MUTED = "#64748b"
 
-_V2_CSS = """
+_V2_CSS = FLOW_CSS + """
 :root { --ref:#176B55; --quant:#C2705C; --good:#238164; --warn:#B87710; --bad:#A53939; --na:#8A929C; --deg:#D97706;
   --paper:#F4F1EA; --bg:#F4F1EA; --card:#FFFDF8; --border:#D9D4C9; --border-strong:#B8C4C5;
   --ink:#17202B; --muted:#66717F; --faint:#87909B; --navy:#112B3A; --navy-2:#173F51;
@@ -414,29 +418,6 @@ body { font-family: -apple-system,'Inter','Helvetica Neue','Segoe UI','PingFang 
   background-size:32px 32px; }
 .wrap { max-width:1120px; margin:0 auto; padding:42px 34px 140px; }
 a { color:var(--accent); text-decoration:none; }
-/* Hero header */
-.topbar { position:relative; overflow:hidden; margin-bottom:22px; padding:30px 34px 32px; color:#fff;
-  background:linear-gradient(135deg,var(--navy),var(--navy-2)); border:1px solid rgba(255,255,255,.08);
-  border-radius:22px; box-shadow:var(--shadow); }
-.topbar::after { content:'AB'; position:absolute; right:-14px; bottom:-74px; color:rgba(150,230,195,.07);
-  font-family:var(--mono); font-size:190px; font-weight:900; line-height:1; pointer-events:none; }
-.report-kicker { position:relative; z-index:1; display:flex; align-items:center; gap:10px; margin-bottom:18px;
-  color:var(--mint); font-family:var(--mono); font-size:11px; font-weight:800; letter-spacing:.11em; text-transform:uppercase; }
-.brand-mark { display:inline-grid; place-items:center; width:30px; height:30px; color:var(--navy); background:var(--mint);
-  border-radius:9px; font-family:var(--mono); font-size:11px; font-weight:900; letter-spacing:0;
-  box-shadow:inset 0 0 0 1px rgba(255,255,255,.45); }
-.topbar h1 { position:relative; z-index:1; max-width:760px; font-size:clamp(30px,4vw,46px); font-weight:800;
-  line-height:1.08; letter-spacing:-.045em; margin-bottom:10px; }
-.topbar .ts { position:relative; z-index:1; color:#C9D8DE; font-size:13px; font-weight:450; }
-.topbar .accent-line { position:relative; z-index:1; width:44px; height:3px; background:var(--mint); border-radius:2px; margin-top:18px; }
-/* Sticky nav */
-.nav { position:sticky; top:10px; z-index:20; display:flex; gap:5px; margin-bottom:24px; padding:7px; flex-wrap:wrap;
-  background:rgba(255,253,248,.94); border:1px solid rgba(17,43,58,.12); border-radius:12px;
-  box-shadow:0 8px 24px rgba(17,43,58,.07); backdrop-filter:blur(12px); }
-.nav a { padding:7px 13px; font-size:12px; font-weight:700; color:var(--muted); border-radius:8px;
-  border:1px solid transparent; transition:all .16s ease; }
-.nav a:hover { color:var(--navy); background:#F5F2EB; }
-.nav a.active { color:var(--navy); background:var(--accent-soft); border-color:rgba(23,107,85,.2); }
 /* Sections */
 section { background:var(--card); border:1px solid rgba(17,43,58,.12); border-radius:18px; padding:30px 32px; margin-bottom:24px;
   box-shadow:0 10px 30px rgba(17,43,58,.055); scroll-margin-top:88px; }
@@ -669,7 +650,7 @@ html { scroll-behavior:smooth; }
 _V2_JS = r"""
 (function(){
 "use strict";
-const R = window.__REPORT__;
+let R = window.__REPORT__;
 const C={ref:"#176B55",quant:"#C2705C",topk:"#4F46E5",good:"#238164",warn:"#B87710",bad:"#A53939",na:"#8A929C",deg:"#D97706",ink:"#17202B",muted:"#66717F",border:"#D9D4C9"};
 const el=(id)=>document.getElementById(id);
 const ns="http://www.w3.org/2000/svg";
@@ -693,19 +674,20 @@ async function copyReportText(text,button){
   }catch(err){window.prompt("复制下面内容：",text);}
 }
 
+""" + FLOW_JS + r"""
 // ---- metric 指标解释 ----
 const HELP={
-  cos_sim:{t:"Cosine Similarity (逐 token 余弦)",f:"cos = (a·b)/(‖a‖·‖b‖)",r:"0~1, ≥0.99 视为对齐",i:"<0.99 即发散: 该层 ref/quant 输出方向偏离; 越接近 1 量化越无损。"},
-  rel_l2:{t:"相对 L2 误差",f:"rel_l2 = ‖a−b‖₂ / ‖b‖₂",r:"越低越好 <0.05 OK",i:"整层输出的相对误差; 越低量化精度越接近参考。"},
+  cos_sim:{t:"层输出余弦相似度",f:"cos = (a·b)/(‖a‖·‖b‖)",r:"−1 到 1，0.99 是本页筛查线",i:"将对齐后的整层输出展平。越接近 1 代表方向越接近，仍需核对幅值、局部位置和最终分布。"},
+  rel_l2:{t:"相对 L2 误差",f:"rel_l2 = ‖Quant−Ref‖₂ / ‖Ref‖₂",r:"越低越接近参考输出",i:"包括上游累积偏差。相对误差可以超过 100%，还需结合余弦判断方向变化。"},
   snr:{t:"信噪比 (dB)",f:"snr = 10·log₁₀(P_signal / P_noise)",r:">20dB 优, <10dB 差",i:"信号能量与噪声能量之比; dB 越高误差越被信号压制。"},
-  patch_recovery:{t:"Patch Recovery (子图恢复率)",f:"(baseline_l2 − patched_l2) / baseline_l2",r:"0~1 高=好; 负=耦合",i:"把该子图改回 ref 输出后整层误差的消除比例; 70% 即消除 70%; 负值=softmax 耦合 (Q/KV 单独替换打破相对关系)。"},
+  patch_recovery:{t:"Patch Recovery (子图恢复率)",f:"(baseline_l2 − patched_l2) / baseline_l2",r:"上限 1，负值表示误差增加",i:"把该子图改回 ref 输出后整层误差的消除比例; 恢复 70% 表示剩余误差为原来的 30%。负值可能来自分支耦合或误差抵消被打破。"},
   self_rot_err:{t:"SelfRotErr (自量化误差)",f:"‖quant_op(ref_in) − ref_op(ref_in)‖ / ‖ref_op(ref_in)‖",r:"<0.02 好, >=0.10 坏",i:"喂同样 ref 输入, 该算子自身量化的相对误差; 隔离了上游污染, 是最强的根因证据。"},
   rot_b_err:{t:"RotBErr (边界误差 含上游)",f:"‖quant_op(quant_in) − ref_op(ref_in)‖ / ‖ref_op(ref_in)‖",r:"<0.05 好, >=0.15 坏",i:"喂量化输入测的边界误差, 包含上游累计污染; 比 SelfRotErr 高则说明上游也在贡献误差。"},
-  input_recovery:{t:"Input Recovery (上游输入恢复)",f:"(baseline_l2 − patched_input_l2) / baseline_l2",r:"0~1 高=上游污染重",i:"把上游输入改回 ref 后整层误差的消除比例; 高即上游污染严重, 问题在前面层。"},
+  input_recovery:{t:"Input Recovery (上游输入恢复)",f:"(baseline_l2 − patched_input_l2) / baseline_l2",r:"上限 1，越高越值得优先复查上游",i:"把上游输入改回 ref 后整层误差的消除比例; 该实验同时改变本层各分支的输入和路由，需要进一步拆分验证。"},
   baseline_l2:{t:"整层基线误差",f:"rel_l2(quant_out, ref_out) = ‖a−b‖₂/‖b‖₂",r:"<0.05 OK, >=0.20 坏",i:"整层量化输出的相对 L2 误差, L2 诊断的基线 (反事实的对照)。"},
   top1_match:{t:"Top-1 Token Match",f:"argmax(ref_logits)==argmax(quant_logits)",r:"True/False",i:"该位置 ref 和 quant 选中的下一个 token 是否一致; False 即量化改变了贪心解码路径。"},
   token_wise_kl:{t:"Token-wise KL(ref‖quant)",f:"Σ p·log(p/q), p=ref, q=quant 概率",r:"越低越好 ~0",i:"每位置参考分布相对量化分布的 KL; 高则两分布差异大, 选词路径可能分叉。"},
-  token_wise_cos:{t:"Token-wise Logits Cos",f:"cos(ref_logits, quant_logits) per position",r:"0~1 高=好",i:"每位置全词表 logits 的余弦相似度; 高即分布形状一致。"},
+  token_wise_cos:{t:"Token-wise Logits Cos",f:"cos(ref_logits, quant_logits) per position",r:"−1 到 1",i:"分数向量的方向越接近，余弦越高。用 KL 和排名进一步检查分布。"},
   topk_overlap:{t:"Top-K Overlap",f:"|ref_topk ∩ quant_topk| / k",r:"0~1 高=好",i:"候选词集合重合度; 低即候选集都不同, 解码分歧大。"},
   first_divergence:{t:"L1 首个诊断候选层",f:"Δᵢ=cosᵢ−cosᵢ₋₁；baseline=median(最近 10 个 Δ)；MAD=median(|Δ−baseline|)",r:"优先: Δ < baseline−5×MAD 且 Δ<−0.005，并检查后续 3 层是否持续；回退: 首个 cos<0.99",i:"优先寻找相邻层之间异常且持续的局部突降，避免把逐层缓慢累积误差的首次阈值越界误当成根因。未找到显著突降时，才使用首个 cos_sim<0.99 的层作为辅助候选。"},
   logits_scatter:{t:"Ref vs Quant Logits 散点图",f:"每个点=(同一 position、同一 Top-K token 的 Ref logit, Quant logit)",r:"横轴=Ref logit；纵轴=Quant logit；虚线 y=x 表示完全一致",i:"每个已采集 position 分别取 generation config 指定的 Ref/Quant Top-K 并集，只展示真正可能参与解码的候选。点越贴近 y=x 越一致；虚线上方表示 Quant logit 更高，下方表示更低。候选超过 2000 点时在 Top-K 候选池内做确定性均匀下采样。"},
@@ -750,86 +732,11 @@ function renderScopeBanner(o){
   if(o.activation_quant_enabled===true&&o.activation_quant_backend)tags.push('<span class="pill muted">BACKEND · '+esc(o.activation_quant_backend)+'</span>');
   if(o.activation_quant_enabled===true&&o.activation_quant_group_size!=null)tags.push('<span class="pill muted">GROUP · '+esc(o.activation_quant_group_size)+'</span>');
   let l2Note="";
-  if(hasL2)l2Note='<div class="scope-note"><b>L2 口径独立：</b>子图反事实诊断基于 checkpoint 权重路径，不重放 L1 的 Activation QDQ hooks。</div>';
+  if(hasL2)l2Note='<div class="scope-note"><b>L2 口径独立</b> · 子图回放的激活量化取决于本次 L2 设置和算子支持。请核对缓存与当前回放配置。</div>';
   const prefix=hasL1?"L1 COMPARISON SCOPE":"DIAGNOSTIC SCOPE";
   return '<div class="scope-banner '+cls+'"><div class="scope-kicker">'+prefix+'</div><div class="scope-title">'+title+'</div>'+
     '<div class="scope-copy">'+copy+'</div><div class="scope-meta">'+tags.join("")+'</div>'+l2Note+'</div>';
 }
-function renderOverview(){
-  const o=R.overview||{};const root=el("overview");
-  const st=R.run_status||"PARTIAL";
-  const statusPill = st==="SUCCESS"?"ok":(st==="PARTIAL"?"warn":(st==="INVALID_RUN"||st==="FAILED"?"bad":"warn"));
-  const statusLabel={SUCCESS:"成功",PARTIAL:"部分完成",INVALID_RUN:"输入无效",INCONCLUSIVE:"结论存疑",FAILED:"失败"}[st]||st;
-  let bndClass="muted",bndTxt="未做定界";
-  if(o.boundary_result==="CLEAN"){bndClass="ok";bndTxt="生成通顺 (量化本身可能 OK)";}
-  else if(o.boundary_result==="GARBLED"){bndClass="bad";bndTxt="生成乱码 (量化本身有问题)";}
-  else if(o.boundary_result==="TRUNCATED"){bndClass="warn";bndTxt="思维链截断";}
-  else if(o.boundary_result==="INTERMITTENT_LOGITS_ALIGNED"){bndClass="ok";bndTxt="当前 logits boundary 未发现明显偏差";}
-  else if(o.boundary_result==="INTERMITTENT_RANKING_SENSITIVE"){bndClass="warn";bndTxt="Top-1 低 margin 敏感分叉";}
-  else if(o.boundary_result==="INTERMITTENT_LOGITS_MISMATCH"){bndClass="bad";bndTxt="sampler 前 logits 已出现明显偏差";}
-  let gtHit="";
-  if(o.ground_truth_hit===true)gtHit='<span class="pill ok">GT 命中</span>';
-  else if(o.ground_truth_hit===false)gtHit='<span class="pill bad">GT 未命中</span>';
-  const conf=num(o.confidence);
-  const confBar = conf===null?'<div class="val">—</div><div class="tip">无对应 L2 定位证据</div>':
-    ('<div class="conf-wrap"><div class="conf-bar" style="width:'+clamp(conf*100,0,100).toFixed(0)+'%"></div></div>'
-    +'<div class="tip">可信度 '+pct(conf,0)+'</div>');
-  const inputMode=o.input_mode==="messages"?"Chat messages · apply_chat_template":(o.input_mode==="captured_logits"?"Captured vLLM input_ids · replay":(o.input_mode==="prompt"?"Raw prompt":(o.input_mode||"—")));
-  const activationGroup=o.activation_quant_group_size==null?"":(" · group "+o.activation_quant_group_size);
-  const activationText=o.activation_quant_enabled===true?("ON · "+(o.activation_quant_type||"AUTO")+" · "+(o.activation_quant_backend||"auto")+activationGroup):
-    (o.activation_quant_enabled===false?"OFF":"未记录");
-  let alert="";
-  if(st==="INVALID_RUN"){alert='<div class="alert-invalid">输入无效 (模型加载/forward 失败或全 NaN)。以下排名仅供参考, 不可作为定论。'+hIcon("baseline_l2")+'</div>';}
-  if(st==="INCONCLUSIVE"){alert='<div class="alert-invalid">结论存疑: L1 逐层对齐结果与生成定界不一致, 需人工复核 (可能 framework 层误差/截断/采样差异)。'+hIcon("cos_sim")+'</div>';}
-  let capturedPanel="";
-  const cr=o.captured_replay;
-  if(o.boundary_issue_mode==="intermittent"&&cr){
-    const verdict=cr.verdict||"—";
-    const verdictCls=verdict==="INTERMITTENT_LOGITS_ALIGNED"?"ok":(verdict==="INTERMITTENT_RANKING_SENSITIVE"?"warn":"bad");
-    const cosVal=cr.mean_cosine==null?"—":fix(cr.mean_cosine,6);
-    const klVal=cr.max_kl==null?"—":fix(cr.max_kl,6);
-    const overlapVal=cr.min_topk_overlap==null?"—":pct(cr.min_topk_overlap,1);
-    capturedPanel='<div class="card" style="margin-top:12px;border-left:3px solid '+(verdictCls==="ok"?C.good:(verdictCls==="warn"?C.warn:C.bad))+'">'
-      +'<h3>Captured vLLM vs Transformers Replay</h3>'
-      +'<div class="scope-meta"><span class="pill muted">'+esc(cr.input_token_count||0)+' input tokens</span>'
-      +'<span class="pill muted">'+esc(cr.compared_position_count==null?(cr.compared_positions||[]).length:cr.compared_position_count)+' positions</span>'
-      +'<span class="pill '+verdictCls+'">'+esc(verdict)+'</span></div>'
-      +'<div class="kv" style="margin-top:8px"><span class="k">Top-1 match</span><span class="v">'+esc(cr.top1_match_count||0)+' / '+esc(cr.top1_total||0)+'</span>'
-      +'<span class="k">Mean cosine</span><span class="v">'+cosVal+'</span>'
-      +'<span class="k">Max KL</span><span class="v">'+klVal+'</span>'
-      +'<span class="k">Min Top-K overlap</span><span class="v">'+overlapVal+'</span>'
-      +'<span class="k">First mismatch</span><span class="v">'+esc(cr.first_mismatch_position==null?"—":cr.first_mismatch_position)+'</span>'
-      +'<span class="k">First Top-1 flip</span><span class="v">'+esc(cr.first_top1_flip_position==null?"—":cr.first_top1_flip_position)+'</span></div>'
-      +(cr.missing_metrics?'<div class="tip">'+esc(cr.missing_metrics)+'</div>':"")+'</div>';
-  }
-  root.innerHTML = alert+renderScopeBanner(o)+
-    '<div class="grid cols-3">'+
-      '<div class="card"><h3>定界结论'+hIcon("baseline_l2")+'</h3><div class="pill '+bndClass+'">'+bndTxt+'</div><div class="sub">'+esc(o.boundary_result||"—")+'</div></div>'+
-      '<div class="card"><h3>L1 首个诊断候选层'+hIcon("first_divergence")+'</h3><div class="val">'+(o.first_divergence_layer==null?"—":("layer "+o.first_divergence_layer))+'</div><div class="sub">delta/MAD 优先，阈值回退</div></div>'+
-      '<div class="card"><h3>运行状态</h3><div class="pill '+statusPill+'">'+statusLabel+'</div><div class="sub">'+st+'</div></div>'+
-    '</div>'+
-    '<div class="grid cols-3" style="margin-top:12px">'+
-      '<div class="card"><h3>误差边界 (关键子图)'+hIcon("patch_recovery")+'</h3><div class="val" style="color:'+C.good+'">'+esc(o.best_repair_point||"—")+'</div><div class="sub">误差峰值出现的 coarse 子图边界</div></div>'+
-      '<div class="card"><h3>根因算子 (主要嫌疑)'+hIcon("self_rot_err")+'</h3><div class="val" style="color:'+C.bad+'">'+esc(o.source_candidate||"—")+'</div><div class="sub">子图内最可能的根因算子</div></div>'+
-      '<div class="card"><h3>定位可信度'+hIcon("confidence")+'</h3>'+confBar+'</div>'+
-    '</div>'+
-    '<div class="grid cols-2" style="margin-top:12px">'+
-      '<div class="card"><h3>问题链路</h3><div class="val" style="font-size:15px">'+esc(o.problem_path||"—")+'</div>'+
-        (gtHit?('<div style="margin-top:6px">'+gtHit+'</div>'):"")+'</div>'+
-      '<div class="card"><h3>模型 / 运行口径</h3><div class="kv">'+
-        '<span class="k">模型</span><span class="v">'+esc(o.model_name||"—")+'</span>'+
-        '<span class="k">量化格式</span><span class="v">'+esc(o.quant_format||"—")+'</span>'+
-        '<span class="k">权重执行</span><span class="v">'+esc(o.quant_method||"—")+'</span>'+
-        '<span class="k">Activation</span><span class="v">'+esc(activationText)+'</span>'+
-        '<span class="k">输入方式</span><span class="v">'+esc(inputMode)+'</span>'+
-        '<span class="k">设备</span><span class="v">'+esc(o.device_mode||"—")+'</span>'+
-        '<span class="k">Ref</span><span class="v" style="font-size:11px">'+esc(o.ref_model_path||"—")+'</span>'+
-        '<span class="k">Quant</span><span class="v" style="font-size:11px">'+esc(o.quant_model_path||"—")+'</span>'+
-        '<span class="k">输入</span><span class="v input-preview" style="font-size:11px">'+esc(o.prompt||"")+'</span>'+
-      '</div></div>'+
-    '</div>'+capturedPanel;
-}
-
 // ====================================================================
 // L1: 首个发散层卡片 + 可折叠全量表 (无柱状图)
 // ====================================================================
@@ -841,18 +748,23 @@ function renderL1(){
   let divIdx=-1,badIdx=-1,badCnt=0;
   for(let i=0;i<Ls.length;i++){
     const v=num(Ls[i].cos_sim);
-    const isBad=(v!==null&&v<BAD_THRESHOLD)||Ls[i].is_first_divergence===true;
+    const isBad=v!==null&&v<BAD_THRESHOLD;
     if(isBad){badCnt++;if(badIdx<0)badIdx=i;}
     if(Ls[i].is_first_divergence===true&&divIdx<0)divIdx=i;
   }
   // 优先用 delta 检测的层, 没有才回退到 threshold
   const showIdx=divIdx>=0?divIdx:badIdx;
+  const missing=Ls.filter(l=>num(l.cos_sim)===null).length;
+  if(showIdx<0 && missing){
+    root.innerHTML='<div class="alert-invalid">'+missing+' 个检查点缺少有效余弦相似度，无法确认全层对齐。请先检查 NaN / Inf 和零范数。</div>';
+    return;
+  }
   if(showIdx<0){
     root.innerHTML='<div class="card" style="border-left:3px solid '+C.good+';background:rgba(91,140,90,0.06);padding:16px 18px">'
       +'<div style="display:flex;align-items:center;gap:10px">'
       +'<span style="font-size:22px;color:'+C.good+';line-height:1">✓</span>'
-      +'<div><div style="font-size:16px;font-weight:700;color:'+C.good+'">全部对齐</div>'
-      +'<div style="font-size:13px;color:var(--muted)">所有 '+Ls.length+' 层 cos_sim ≥ 0.99, 未发现发散层。</div></div>'
+      +'<div><div style="font-size:16px;font-weight:700;color:'+C.good+'">未发现低于阈值的层</div>'
+      +'<div style="font-size:13px;color:var(--muted)">全部 '+Ls.length+' 个检查点均达到 cos ≥ 0.99 的筛查线。</div></div>'
       +'</div></div>';
     el("l1legend").innerHTML="";
     return;
@@ -861,7 +773,7 @@ function renderL1(){
   const v=num(L.cos_sim);
   const tier=v===null?C.na:cosTier(v);
   const tags=[];
-  if(L.is_first_divergence)tags.push('<span class="tag fd">首次发散 (delta检测)</span>');
+  if(L.is_first_divergence)tags.push('<span class="tag fd">首个诊断候选</span>');
   if(L.is_max_error)tags.push('<span class="tag max">最大误差</span>');
   // 如果 delta 检测层和 threshold 层不同, 显示辅助告警
   let auxAlert="";
@@ -880,7 +792,7 @@ function renderL1(){
     +'</div>'
     +(tags.length?('<div style="margin-top:8px">'+tags.join("")+'</div>'):"")
     +auxAlert
-    +'<div style="margin-top:10px;font-size:12px;color:var(--muted)">共 '+Ls.length+' 层检查 · 累计 '+badCnt+' 层 cos_sim &lt; 0.99。</div>'
+    +'<div style="margin-top:10px;font-size:12px;color:var(--muted)">共 '+Ls.length+' 个检查点 · '+badCnt+' 个 cos &lt; 0.99 · '+missing+' 个无有效余弦值。</div>'
     +'</div>';
   root.innerHTML=html;
   el("l1legend").innerHTML="";
@@ -954,9 +866,12 @@ function renderL2(){
     const subs=L.subgraphs||[];
     if(!subs.length){html+='<div class="empty">无子图</div></div>';return;}
     // subgraph recovery bar chart
-    const W=1000,H=Math.max(120,subs.length*26+30),mL=220,mR=14,mT=10,mB=24,pw=W-mL-mR,ph=H-mT-mB;
+    const W=1000,H=Math.max(130,subs.length*36+48),mL=220,mR=82,mT=10,mB=24,pw=W-mL-mR,ph=H-mT-mB;
     const bw=18;const gap=(ph- subs.length*bw)/(subs.length>1?subs.length-1:1)||0;
-    const X=v=>mL+pw*clamp(v,-0.1,1.1)/1.2;
+    const left=Math.min(0,...subs.map(s=>num(s.patch_recovery)||0));
+    const right=Math.max(1,...subs.map(s=>num(s.patch_recovery)||0));
+    const X=v=>mL+pw*(v-left)/(right-left);
+    const zero=X(0);
     const Y=i=>mT+i*(bw+gap);
     const s=svgBox(W,H);
     // x: 0..1 (recovery), negatives shown as small
@@ -973,9 +888,9 @@ function renderL2(){
       if(pr!==null){
         const rcol=isDegradedQuantType(sg.quant_type)?C.deg:recColor(pr);
         const xv=X(pr);
-        if(pr>=0){s.appendChild(E("rect",{x:mL,y:y,width:Math.max(xv-mL,1),height:bw,fill:rcol,opacity:0.85,rx:2}));}
-        else{s.appendChild(E("rect",{x:xv,y:y,width:Math.max(mL-xv,1),height:bw,fill:rcol,opacity:0.85,rx:2}));}
-        const tx=E("text",{x:(pr>=0?xv+4:mL+4),y:y+bw/2+3,"text-anchor":"start",class:"axis"});tx.textContent="rec "+pct(pr);s.appendChild(tx);
+        if(pr>=0){s.appendChild(E("rect",{x:zero,y:y,width:Math.max(xv-zero,1),height:bw,fill:rcol,opacity:0.85,rx:2}));}
+        else{s.appendChild(E("rect",{x:xv,y:y,width:Math.max(zero-xv,1),height:bw,fill:rcol,opacity:0.85,rx:2}));}
+        const tx=E("text",{x:(pr>=0?xv+4:zero+4),y:y+bw/2+3,"text-anchor":"start",class:"axis"});tx.textContent="rec "+pct(pr);s.appendChild(tx);
       } else {
         const tx=E("text",{x:mL+4,y:y+bw/2+3,class:"axis",fill:C.na});tx.textContent="未执行 patch";s.appendChild(tx);
       }
@@ -983,8 +898,8 @@ function renderL2(){
       if(sg.is_repair_point){s.appendChild(E("rect",{x:mL-4,y:y-4,width:pw+8,height:bw+8,fill:"none",stroke:C.good,"stroke-width":2,rx:3}));}
       if(sg.is_source_candidate){s.appendChild(E("rect",{x:mL-1,y:y-1,width:pw+2,height:bw+2,fill:"none",stroke:C.bad,"stroke-width":2,rx:2}));}
     });
-    const ax=E("line",{x1:mL,x2:mL,y1:mT,y2:mT+ph,stroke:C.border});s.appendChild(ax);
-    html+='<div class="tip" style="margin-bottom:4px"><span style="color:'+C.good+'">■</span> Patch Recovery（高=好）· 橙色=W4 降级量化 · 空值=未执行/不可 patch</div>';
+    const ax=E("line",{x1:zero,x2:zero,y1:mT,y2:mT+ph,stroke:C.border});s.appendChild(ax);
+    html+='<div class="tip" style="margin-bottom:4px"><span style="color:'+C.good+'">■</span> Patch Recovery · 负值表示替换后误差增加 · 橙色为 W4 · 空值表示未执行或无法替换</div>';
     html+=svgOuter(s);
     html+=l2MetricsTable(subs);
     // interpretation line
@@ -1005,7 +920,7 @@ function interpretRotBErr(subs){
   const tn=top.name.replace("self_attn.","sa.").replace("mlp.","m.");
   const tv=top.rot_b_err;
   let parts=[];
-  if(tv>=0.15){parts.push(tn+"="+fix(tv,3)+"（极高，主要误差源）");}
+  if(tv>=0.15){parts.push(tn+"="+fix(tv,3)+"（包含上游误差，需固定输入复核）");}
   else if(tv>=0.05){parts.push(tn+"="+fix(tv,3)+"（偏高）");}
   else{parts.push("所有子图 rot_b_err < 0.05，边界误差可控");}
   // mention 2nd highest if significantly different
@@ -1018,7 +933,7 @@ function interpretRotBErr(subs){
       parts.push(s2n+"="+fix(s2.rot_b_err,3)+"（同量级）");
     }
   }
-  return "解读: "+parts.join("；")+"。";
+  return "边界误差读数　"+esc(parts.join(" · "))+"。";
 }
 function svgOuter(s){const w=document.createElement("div");w.className="chart-scroll";w.appendChild(s.cloneNode(true));return w.outerHTML;}
 function appendChart(root,s){const w=document.createElement("div");w.className="chart-scroll";w.appendChild(s);root.appendChild(w);}
@@ -1127,7 +1042,7 @@ async function loadCapturedPositionDetails(position){
   const p=Number(position);if(logitsDetailIndex&&logitsDetailIndex.has(p))return logitsDetailIndex.get(p);
   if(logitsDetailLoads.has(p))return logitsDetailLoads.get(p);
   const promise=fetch("/__accuracy_bench__/logits-detail?report="+encodeURIComponent(path)+"&position="+encodeURIComponent(p),{cache:"no-store"})
-    .then(resp=>resp.ok?resp.json():null).then(payload=>{const row=payload&&payload.detail;return row?insertCapturedDetail(row):-1;}).catch(()=>-1);
+    .then(resp=>resp.ok?resp.json():null).then(payload=>{const row=payload&&payload.detail;return row&&R.logits===L?insertCapturedDetail(row):-1;}).catch(()=>-1);
   logitsDetailLoads.set(p,promise);return promise;
 }
 function selectLogicalPosition(position,loadMissing=true){
@@ -1218,11 +1133,17 @@ function renderBranchCandidate(){
     +(branch.context_text?'<div class="branch-context">'+esc(branch.context_text)+'</div>':'')+'<div class="replay-actions"><button id="branch-locate">定位此 position</button><button id="branch-copy-gen">复制生成前缀</button><button id="branch-copy-recap">复制 logprobs 请求片段</button></div></div>';
   el("branch-locate").addEventListener("click",()=>{const ps=allLogitsPositions(),radius=Math.max(64,Number(branch.window_size||16)*4);logitsRankFilter=0;
     logitsRangeStart=Math.max(Number(ps[0]||0),position-radius);logitsRangeEnd=Math.min(Number(ps[ps.length-1]||position),position+radius);logitsSelectedPosition=position;refreshLogitsViews(true);});
+  el("branch-copy-gen").hidden=gen.length!==position+1;
+  el("branch-copy-recap").hidden=recap.length!==position+2;
   el("branch-copy-gen").addEventListener("click",event=>copyReportText(JSON.stringify(gen),event.currentTarget));
   el("branch-copy-recap").addEventListener("click",event=>copyReportText(JSON.stringify({prompt:recap,max_tokens:1,stream:false,prompt_logprobs:Number(L.available_top_k||branch.top_k)},null,2),event.currentTarget));
 }
 function renderLogits(){
   const root=el("logits");const L=R.logits;
+  if(R.sampling_traces?.length){
+    renderSamplingFlow(root,R.sampling_traces);
+    return;
+  }
   if(!L||!L.token_positions||!L.token_positions.length){
     const reason=(R.overview&&R.overview.logits_error)||"未采集 logits 对比";
     root.innerHTML='<div class="empty"><div class="empty-icon">—</div><div class="empty-text">未采集 logits 对比</div><div class="empty-hint">'+esc(reason)+'</div></div>';return;
@@ -1234,11 +1155,12 @@ function renderLogits(){
     const diagnosticIndex=diagnosticPos==null?-1:L.token_positions.indexOf(Number(diagnosticPos));
     curPos=diagnosticIndex>=0?diagnosticIndex:(L.position_mode==="prompt_prefill"?L.token_positions.length-1:0);
   }
+  if(L.position_mode==="prompt_prefill")logitsSelectedPosition=L.token_positions[curPos];
   const ranks=logitsRanks();if(logitsRankFilter===null)logitsRankFilter=0;
   const fullPositions=allLogitsPositions();if(logitsRangeStart===null)logitsRangeStart=Number(fullPositions[0]);
   if(logitsRangeEnd===null)logitsRangeEnd=Number(fullPositions[fullPositions.length-1]);
   let modeNote="采集位置语义未记录；请结合生成方式人工确认 position 含义。";
-  if(L.position_mode==="prompt_prefill")modeNote="这里展示 Prompt prefill 各位置的 next-token 预测；只有最后一行对应首个 Decode Token，页面已默认选中最后一行。前面的 position 不是生成序列。";
+  if(L.position_mode==="prompt_prefill")modeNote="这里展示 Prompt prefill 各位置的 next-token 预测；只有最后一行对应首个 Decode Token，页面已默认选中最后一行。前面的 position 不是生成序列。L1 的概率来自原始 logits 的 softmax，未执行温度缩放或采样。要比较真实采样步骤，请在 Boundary 必现模式开启采样链路。";
   else if(L.position_mode==="generation")modeNote="这里展示自回归生成的 Decode step；Position 0 对应首个 Decode Token。";
   else if(L.position_mode==="captured_replay")modeNote="这里按固定 request 的 input_ids 做 teacher-forced 对齐；Position p 的 logits 预测 input_ids[p+1]。Top-N 比较双方 rank 1…N 的备选集合，固定 request token 会额外以 ★ 展示，但排名低于 N 时不参与 Top-N 集合判定。";
   if(L.display_sampled){
@@ -1351,16 +1273,37 @@ function renderLines(){
     appendChart(root,sk);
   }
 }
-function avgKL(){const k=R.logits.token_wise_kl||[];const f=k.map(x=>num(x)).filter(x=>x!==null);if(!f.length)return"—";return (f.reduce((a,b)=>a+b,0)/f.length).toFixed(4);}
+function avgKL(){return fix(R.insights?.logits?.mean_kl,4);}
+function appendReplayGuide(card,position,k,priority){
+  const L=R.logits,ids=(L.input_ids||[])[0]||[],end=Number(position)+1;
+  const guide=document.createElement('div');guide.className='replay-next-step';
+  guide.textContent=priority;
+  card.appendChild(guide);
+  if(!Number.isInteger(end)||end<1||end>ids.length){
+    guide.append(' 报告缺少完整输入 ID，无法复制精确前缀。');
+    return;
+  }
+  const hasTarget=end<ids.length;
+  guide.append(' 用 input_ids[:'+end+'] 从该位置开始生成。'+
+    (hasTarget?' 重新采集固定目标 #'+ids[end]+' 时用 input_ids[:'+(end+1)+']，查看最后一行 prompt_logprobs。':' 原输入已结束，没有下一枚固定目标 token。')+
+    ' 保留原模型和采样配置。截断可能改变分块和调度，请同时复测完整请求与原并发数。');
+  const actions=document.createElement('div');actions.className='replay-actions';
+  function add(label,fragment){
+    const b=document.createElement('button');b.type='button';b.textContent=label;
+    b.onclick=()=>copyReportText(JSON.stringify(fragment()),b);actions.appendChild(b);
+  }
+  add('复制生成前缀 token IDs',()=>ids.slice(0,end));
+  if(hasTarget)add('复制 prompt_logprobs 请求片段',()=>({prompt:ids.slice(0,end+1),max_tokens:1,stream:false,prompt_logprobs:Number(L.available_top_k||k)}));
+  guide.appendChild(actions);
+}
 function renderCapturedPositionWithoutDetails(root,position){
   const L=R.logits,state=positionState(position,logitsRankFilter),inputRow=(L.input_ids||[])[0]||[],targetIndex=Number(position)+1,targetId=targetIndex<inputRow.length?Number(inputRow[targetIndex]):null;
-  const gen=inputRow.slice(0,Math.min(inputRow.length,Number(position)+1)),recap=inputRow.slice(0,Math.min(inputRow.length,Number(position)+2)),card=document.createElement("div");card.className="card";
+  const card=document.createElement("div");card.className="card";
   const badge=state.top1===null?'<span class="pill">状态未记录</span>':(state.top1?'<span class="pill '+(state.overlap!==null&&state.overlap>=state.k?'ok':'warn')+'">Top-1 一致</span>':'<span class="pill bad">Top-1 翻转</span>');
-  card.innerHTML='<h3>Position '+position+' · 全量状态 '+badge+'</h3><div class="tip">Top-'+state.k+' overlap='+(state.overlap===null?'未记录':state.overlap+'/'+state.k)+' · 固定 request 目标 token #'+(targetId===null?'—':targetId)
-    +'。'+(R._logits_detail_path?'正在从原始 boundary_result.json 加载该 position 的概率明细…':'该 position 的完整概率对象未嵌入轻量 HTML；状态与复现前缀仍来自全量比较结果。')+'</div><div class="replay-next-step"><b>下一步：</b>生成边界使用 <code>input_ids[:'+(Number(position)+1)+']</code>；重新采集固定目标 token 使用 <code>input_ids[:'+(Number(position)+2)+']</code>。'
-    +'<div class="replay-actions"><button id="logical-copy-gen">复制生成前缀 token IDs</button><button id="logical-copy-recap">复制 prompt_logprobs 请求片段</button></div></div>';
-  root.innerHTML="";root.appendChild(card);el("logical-copy-gen").addEventListener("click",event=>copyReportText(JSON.stringify(gen),event.currentTarget));
-  el("logical-copy-recap").addEventListener("click",event=>copyReportText(JSON.stringify({prompt:recap,max_tokens:1,stream:false,prompt_logprobs:Number(L.available_top_k||state.k)},null,2),event.currentTarget));
+  card.innerHTML='<h3>Position '+Number(position)+' · 全量状态 '+badge+'</h3><div class="tip">Top-'+state.k+' overlap='+(state.overlap===null?'未记录':state.overlap+'/'+state.k)+(targetId===null?'':' · 固定 request 目标 token #'+targetId)
+    +'。'+(R._logits_detail_path?'正在从原始 boundary_result.json 加载该位置的概率明细…':'轻量 HTML 未嵌入该位置的完整概率明细。')+'</div>';
+  appendReplayGuide(card,position,state.k,'');
+  root.replaceChildren(card);
 }
 function renderTopK(i){
   const root=el("logits_topk");if(!root)return;const L=R.logits;if(i<0||!L.ref_topk||!L.ref_topk[i]){if(L.position_mode==="captured_replay"&&logitsSelectedPosition!==null)renderCapturedPositionWithoutDetails(root,logitsSelectedPosition);else root.innerHTML="";return;}
@@ -1410,15 +1353,23 @@ function renderTopK(i){
   const top1=R.logits.token_wise_top1_match&&R.logits.token_wise_top1_match[i];
   const refMargin=num((R.logits.ref_top1_margin||[])[i]);
   const quantMargin=num((R.logits.quant_top1_margin||[])[i]);
-  const matchBadge=top1?'<span class="pill ok">Top-1 一致</span>':'<span class="pill bad">Top-1 不一致</span>';
+  const matchBadge=top1==null?'<span class="pill muted">Top-1 未记录</span>':top1?'<span class="pill ok">Top-1 一致</span>':'<span class="pill bad">Top-1 不一致</span>';
   const summaryBadge=matchCnt+'/'+tot+' positions match';
   const summaryCls=matchCnt===tot?"pill ok":(matchCnt>tot/2?"pill warn":"pill bad");
   const card=document.createElement("div");
   card.className="card";
   card.innerHTML='<h3>Top-'+shownK+' 概率并排'+(L.position_mode==="captured_replay"?' + 固定 request token':'')+' '+hIcon("top1_match")+' <span class="'+summaryCls+'">'+summaryBadge+'</span></h3>'
-    +'<div class="tip"><b>Position '+pos+' · '+role+'</b> · '+inputTokenLabel+' — 当前: '+matchBadge+' · 绿(粗)='+leftName+' 概率 · 橙(细)='+rightName+' 概率'
-    +' · Top-1 margin ('+leftName+'/'+rightName+')='+(refMargin===null?"—":refMargin.toFixed(4))+'/'+(quantMargin===null?"—":quantMargin.toFixed(4))
-    +' · 使用下方 Position 选择器或折线节点切换</div>';
+    +'<div class="position-title"><b>Position '+esc(pos)+' · '+role+'</b>'+matchBadge+'</div>'
+    +'<div class="position-info">'+(targetTokenId==null||L.position_mode==="generation"?'':esc(inputTokenLabel)+' · ')
+    +'KL '+fix(L.token_wise_kl?.[i],5)+' · Top-K 重合 '+pct(L.token_wise_topk_overlap?.[i])+
+    ' · 前两名分差 ('+leftName+' / '+rightName+') '+fix(refMargin,4)+' / '+fix(quantMargin,4)+'</div>';
+  if(L.position_mode==="prompt_prefill"&&targetTokenId!==null){
+    const end=Number(pos)+1;
+    const pre=document.createElement('div');pre.className='prefix';
+    pre.innerHTML='<span>保留前 '+end+' 个 token'+(end<inputRow.length?'，原输入的下一 token 为 #'+esc(inputRow[end]):'，下一步开始生成')+'</span><button class="btn">复制此前缀 ID</button>';
+    pre.querySelector('button').onclick=e=>copyReportText(JSON.stringify(inputRow.slice(0,end)),e.currentTarget);
+    card.appendChild(pre);
+  }
   const picker=document.createElement("div");picker.className="position-picker";picker.setAttribute("aria-label","Top-K position selector");
   const overlapArr=L.token_wise_topk_overlap||[];
   const pageIndices=L.position_mode==="captured_replay"?[]:logitsPageIndices();
@@ -1443,21 +1394,13 @@ function renderTopK(i){
   if(L.position_mode==="captured_replay"){
     const threshold=Number(((R.overview||{}).captured_replay||{}).margin_threshold||0.05);
     const lowMargin=top1===false&&refMargin!==null&&quantMargin!==null&&Math.max(Math.abs(refMargin),Math.abs(quantMargin))<=threshold;
-    const priority=top1===false?(lowMargin?"低 margin Top-1 翻转：先作为敏感分叉复核，不直接判成严重算子偏差。":"Top-1 明确翻转：这是更优先的并发复现候选。"):
-      ("Top-1 仍一致，仅 Top-"+shownK+" 备选集合变化：适合作为附近窗口探针，优先级低于 Top-1 翻转。");
-    const generationPrefix=inputRow.slice(0,Math.min(inputRow.length,Number(pos)+1));
-    const recapturePrefix=inputRow.slice(0,Math.min(inputRow.length,Number(pos)+2));
-    const recaptureFragment={prompt:recapturePrefix,max_tokens:1,stream:false,prompt_logprobs:Number(L.available_top_k||shownK)};
-    const guide=document.createElement("div");guide.className="replay-next-step";
-    guide.innerHTML='<b>下一步：</b>'+priority+' 若要让 Position '+pos+' 成为“下一个 token”边界，用 <code>input_ids[:'+(Number(pos)+1)+']</code> 生成；'
-      +'若要再次核对原 request token #'+(targetTokenId===null?'—':targetTokenId)+' 的 prompt logprobs，用 <code>input_ids[:'+(Number(pos)+2)+']</code>，查看最后一行。'
-      +' 复制的请求片段需合并回原 request，并保留原 model/采样配置。长 prefill 异常可能依赖原总长度、分块和并发调度，因此截断前缀只是定位探针；仍应同时测试原完整 request、该 position 附近窗口及目标并发数。';
-    const actions=document.createElement("div");actions.className="replay-actions";
-    const genButton=document.createElement("button");genButton.type="button";genButton.textContent="复制生成前缀 token IDs";
-    genButton.addEventListener("click",()=>copyReportText(JSON.stringify(generationPrefix),genButton));actions.appendChild(genButton);
-    const captureButton=document.createElement("button");captureButton.type="button";captureButton.textContent="复制 prompt_logprobs 请求片段";
-    captureButton.addEventListener("click",()=>copyReportText(JSON.stringify(recaptureFragment,null,2),captureButton));actions.appendChild(captureButton);
-    guide.appendChild(actions);card.appendChild(guide);
+    const overlap=fullOverlapCount(pos,shownK);
+    const priority=top1==null?'未记录 Top-1 一致性。':
+      !top1?(lowMargin?'低 margin 的 Top-1 翻转，优先核查排名敏感性。':'Top-1 翻转，可选作并发复现候选。'):
+      overlap===null?'Top-1 一致，未记录当前候选集合的重合数。':
+      overlap>=shownK?'Top-1 和 Top-'+shownK+' 集合均一致，仍可检查概率变化。':
+      'Top-1 一致，Top-'+shownK+' 备选集合有变化。';
+    appendReplayGuide(card,pos,shownK,priority);
   }
   root.innerHTML="";
   root.appendChild(card);
@@ -1535,6 +1478,9 @@ function renderBadcase(){
       '<div class="card"><h3>QUANT OUTPUT</h3><pre class="output-box">'+esc(I.quant_output||'')+'</pre></div></div>';
   }
 
+  if(R.sampling_traces?.length){
+    h+='<div class="context-note">这里展示各侧代表运行的完整输出，分词来自解码后文本。实际生成 token ID 和采样分数请按运行编号查看④。</div>';
+  }
   const rt=I.ref_tokens||[],qt=I.quant_tokens||[];
   if(rt.length||qt.length){
     const total=Math.max(rt.length,qt.length),limit=Math.min(total,160);
@@ -1553,7 +1499,7 @@ function renderBadcase(){
 // ---- nav helpers ----
 function goto(id){const e=el(id);if(e){e.scrollIntoView({behavior:"smooth",block:"start"});}}
 window.__selectL2=function(idx){const root=el("l2");if(!root)return;const c=root.querySelector('.l2layer[data-layer="'+idx+'"]');
-  if(!c){goto("l2-section");return;}c.scrollIntoView({behavior:"smooth",block:"start"});c.classList.add("jump-target");
+  if(!c){jumpLayer(idx);return;}c.scrollIntoView({behavior:"smooth",block:"start"});c.classList.add("jump-target");
   window.setTimeout(()=>c.classList.remove("jump-target"),1400);}
 window.__selPos=function(i){if((R.logits||{}).position_mode==="captured_replay")selectLogicalPosition((R.logits.token_positions||[])[i]);else{renderTopK(i);renderLines();}}
 // scroll-spy: highlight nav based on visible section
@@ -1563,9 +1509,10 @@ function initScrollSpy(){
   links.forEach(a=>{const id=a.getAttribute('data-target');const s=el(id);if(s)sections.push({id,el:s,link:a});});
   if(!sections.length)return;
   function update(){const scrollY=window.scrollY+120;let active=sections[0];
-    sections.forEach(s=>{if(s.el.offsetTop<=scrollY)active=s;});
+    sections.forEach(s=>{if(s.el.offsetHeight&&s.el.offsetTop<=scrollY)active=s;});
     links.forEach(a=>a.classList.remove('active'));
     active.link.classList.add('active');}
+  window.__accRefreshNav=update;
   window.addEventListener('scroll',update,{passive:true});
   update();
 }
@@ -1574,7 +1521,11 @@ function initScrollSpy(){
 // __accInitDone guard: scroll-spy + modal listener register ONLY once per page
 // (multi-report index.html re-runs boot() on each sidebar switch)
 function boot(){
-  renderOverview();renderL1();renderL1Table();renderL2();renderLogits();renderBadcase();
+  stopFlows();
+  prepareWorkspace();
+  renderL1();renderLayerFlow();renderL1Table();renderL2();renderLogits();renderBadcase();
+  renderWorkspace();
+  if(window.__accRefreshNav)window.__accRefreshNav();
   if(!window.__accInitDone){
     window.__accInitDone=true;
     initScrollSpy();
@@ -1582,7 +1533,8 @@ function boot(){
     document.addEventListener("keydown",function(e){if(e.key==="Escape")closeModal();});
   }
 }
-if(document.readyState!=="loading")boot();else document.addEventListener("DOMContentLoaded",boot);
+// INSERT_WORKSPACE
+initWorkspace();
 })();
 """
 
@@ -1687,12 +1639,20 @@ def _compact_report_for_html(
     if not isinstance(raw, dict):
         return raw
     compact = dict(raw)
+    compact["insights"] = build_diagnostic_insights(raw)
     logits = raw.get("logits")
     if isinstance(logits, dict):
         positions = list(logits.get("token_positions") or [])
         n = len(positions)
         if limit > 0 and n > limit:
             indices = _html_logits_indices(logits, limit)
+            # The priority row must be clickable even in an offline export.
+            stats = compact["insights"].get("logits") or {}
+            for key in ("focus_position", "max_kl_position", "first_flip"):
+                pos = stats.get(key)
+                if pos is not None and pos in positions:
+                    indices.append(positions.index(pos))
+            indices = sorted(set(indices))
             bounded = dict(logits)
             for key in _LOGITS_POSITION_FIELDS:
                 values = logits.get(key)
@@ -1713,16 +1673,21 @@ def _compact_report_for_html(
     if isinstance(overview, dict) and isinstance(overview.get("captured_replay"), dict):
         overview_copy = dict(overview)
         captured = dict(overview["captured_replay"])
+        if compact["insights"].get("logits"):
+            captured["logits_insights"] = compact["insights"]["logits"]
+        if compact["insights"].get("coverage"):
+            captured["window_coverage"] = compact["insights"]["coverage"]
         compared = list(captured.get("compared_positions") or [])
         captured["compared_position_count"] = int(
             captured.get("compared_position_count") or len(compared)
         )
         if compared:
-            captured["compared_position_range"] = [compared[0], compared[-1]]
+            captured.setdefault("compared_position_range", [compared[0], compared[-1]])
             captured["compared_positions"] = _evenly_sample_indices(compared, 64)
         for key in ("top1_flip_positions", "low_margin_flip_positions", "nonfinite_positions"):
             values = list(captured.get(key) or [])
-            captured[key.replace("_positions", "_count")] = len(values)
+            count_key = key.replace("_positions", "_count")
+            captured[count_key] = max(len(values), captured.get(count_key) or 0)
             if len(values) > 128:
                 captured[key] = _evenly_sample_indices(values, 128)
         overview_copy["captured_replay"] = captured
@@ -1819,13 +1784,13 @@ _HISTORY_MENU_JS = (
     'window.__deleteHistoryReport=async function(){var idx=window.__HISTORY_MENU_IDX;var r=window.__SIDEBAR__[idx]||{};'
     'var rel=r.report_relpath;if(!rel||rel==="."){alert("该条目不是可删除的独立报告目录");return;}'
     'if(!confirm("确认删除本地报告目录 reports/"+rel+"/？\\n此操作会释放该目录占用的磁盘空间。"))return;'
-    'if(location.protocol==="file:"){alert("静态 file:// 页面没有删除本地文件的权限。\\n请运行 python3 serve_reports.py，再从 http://127.0.0.1:8765/latest.html 打开。");return;}'
+    'if(location.protocol==="file:"){alert("静态 file:// 页面没有删除本地文件的权限。\\n请运行 python3 serve_reports.py，再从服务启动时显示的地址打开 latest.html。");return;}'
     'var b=document.getElementById("history-delete-button");b.disabled=true;b.textContent="正在删除…";'
     'try{var health=await fetch("/__accuracy_bench__/health",{cache:"no-store"});var healthBody=await health.json().catch(function(){return {};});'
     'if(!health.ok||healthBody.service!=="accuracy_bench_report_server")throw new Error("当前端口不是 accuracy_bench 报告服务（HTTP "+health.status+"）");'
     'var resp=await fetch("/__accuracy_bench__/delete-report",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:rel})});'
     'var body=await resp.json().catch(function(){return {};});if(!resp.ok)throw new Error(body.error||("HTTP "+resp.status));'
-    'location.assign("/latest.html?refresh="+Date.now());}catch(err){alert("删除失败："+err.message+"\\n请先停止当前 8765 端口上的静态/旧服务，再在 accuracy_bench 根目录运行：\\npython3 serve_reports.py\\n然后重新打开 http://127.0.0.1:8765/latest.html。");'
+    'location.assign("/latest.html?refresh="+Date.now());}catch(err){alert("删除失败："+err.message+"\\n请在 accuracy_bench 根目录运行 python3 serve_reports.py，然后从服务启动时显示的地址打开 latest.html。");'
     'b.disabled=false;b.textContent="删除并释放本地文件";}};'
     'document.addEventListener("click",window.__closeHistoryMenu);window.addEventListener("blur",window.__closeHistoryMenu);'
 )
@@ -1879,7 +1844,7 @@ def _extract_report_meta(rd, raw: dict, dir_hint: str = "") -> dict:
     }
 
 
-def _scan_sibling_reports(output_path: str, current_data: ReportData):
+def _scan_sibling_reports(output_path: str, current_data: ReportData, current_raw=None):
     """扫描 output_path 的上级目录树下所有 report_data.json, 返回 sidebar entries + all_data。
 
     用于在 product_report.html 左侧显示历史报告列表。
@@ -1907,13 +1872,14 @@ def _scan_sibling_reports(output_path: str, current_data: ReportData):
 
     # 过滤掉当前目录的 JSON (当前报告用内存数据, 避免重复)
     sibling_files = [jf for jf in json_files
-                     if (os.path.basename(os.path.dirname(jf)) or "root") != current_dir_name]
+                     if os.path.abspath(os.path.dirname(jf)) != out_dir]
     if not sibling_files:
         return None  # 无兄弟报告
 
     runs = []
     # 当前报告先放进去 (内存数据, 可能 JSON 还没写)
-    current_raw = _compact_report_for_html(current_data.to_dict())
+    if current_raw is None:
+        current_raw = _compact_report_for_html(current_data.to_dict())
     current_boundary = os.path.join(out_dir, "boundary_result.json")
     if os.path.isfile(current_boundary):
         current_raw["_logits_detail_path"] = os.path.relpath(
@@ -1978,6 +1944,8 @@ def _update_latest_report_link(target_path: str) -> str:
     default Windows setup) receive a plain copy at the same stable path.
     """
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if os.environ.get("ACCURACY_BENCH_PRIVATE_RUN") == "1":
+        return os.path.abspath(target_path)
     link_path = os.path.join(repo_root, "latest.html")
     target_path = os.path.abspath(target_path)
     try:
@@ -1991,6 +1959,41 @@ def _update_latest_report_link(target_path: str) -> str:
         except OSError as copy_error:
             logger.debug("Failed to update latest.html: %s", copy_error)
     return link_path
+
+
+def _workspace_html(data, title="", timestamp="", entries=None, current=0):
+    """Embed the same offline workspace in product reports and history."""
+    assets = Path(__file__).with_name("web")
+
+    def read(name):
+        return (assets / name).read_text(encoding="utf-8")
+
+    css = _V2_CSS + _SIDEBAR_CSS + read("workspace.css")
+    controls = read("report.html")
+    scripts = [read(name) for name in ("workspace.js", "architecture.js", "compare.js")]
+    if entries is not None:
+        payload = (
+            f"<script type='application/json' id='reports-data'>{_embed_json_safe(data)}</script>"
+            f"<script type='application/json' id='sidebar-data'>{_embed_json_safe(entries)}</script>"
+            "<script>window.__REPORTS__=JSON.parse(document.getElementById('reports-data').textContent);"
+            "window.__SIDEBAR__=JSON.parse(document.getElementById('sidebar-data').textContent);"
+            f"window.__REPORT__=window.__REPORTS__[{int(current)}];</script>"
+        )
+        controls += _HISTORY_MENU_HTML
+        scripts.append(_HISTORY_MENU_JS)
+    else:
+        payload = (
+            f"<script type='application/json' id='report-data'>{_embed_json_safe(data)}</script>"
+            "<script>window.__REPORT__=JSON.parse(document.getElementById('report-data').textContent);"
+            f"window.__REPORT_TS__={_embed_json_safe(timestamp)};</script>"
+        )
+    js = _V2_JS.replace("// INSERT_WORKSPACE", "\n".join(scripts))
+    return (
+        "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>Accuracy Bench · {html.escape(title or '历史报告')}</title>"
+        f"<style>{css}</style></head><body>{controls}{payload}<script>{js}</script></body></html>"
+    )
 
 
 def generate_product_html_report(
@@ -2026,131 +2029,12 @@ def generate_product_html_report(
         compact_data["_logits_detail_path"] = os.path.relpath(
             boundary_path, reports_root
         ).replace(os.sep, "/")
-    json_blob = _embed_json_safe(compact_data)
-    title = f"acc_bench 精度对齐报告 - {ov.model_name or '—'}"
-
-    # --- 侧边栏: 扫描兄弟报告 ---
-    sidebar_info = _scan_sibling_reports(output_path, report_data)
-
-    body_sections = (
-        '<div class="topbar"><div class="report-kicker"><span class="brand-mark">AB</span>'
-        '<span>ACC BENCH / ALIGNMENT REPORT</span></div><h1>精度对齐报告</h1>'
-        f'<span class="ts">{html.escape(ov.model_name or "")} · {ts}</span>'
-        '<div class="accent-line"></div></div>'
-        '<div class="nav">'
-        '<a href="#overview-section" data-target="overview-section">概览</a>'
-        '<a href="#l1-section" data-target="l1-section">L1 逐层</a>'
-        '<a href="#l2-section" data-target="l2-section">L2 子图</a>'
-        '<a href="#logits-section" data-target="logits-section">Logits</a>'
-        '<a href="#badcase-section" data-target="badcase-section">生成对比</a>'
-        '</div>'
-        '<section id="overview-section"><h2>① 概览 — 一屏结论<span class="section-hint">点击 ❓ 图标看指标解释/公式</span></h2>'
-        '<p class="sec-desc">先确认本次比较口径，再查看模型/设备、定界结论、L1 候选层、L2 误差边界与根因嫌疑。</p>'
-        '<div id="overview"></div></section>'
-        '<section id="l1-section"><h2>② L1 逐层对比</h2>'
-        '<p class="sec-desc">比较每个 decoder block 的输出 hidden state；数值包含截至该层的累计误差，并不等于该层权重自身误差。默认显示首个诊断候选层；点击 "展开全部" 查看逐层 cos_sim / rel_l2 / SNR。'
-        '绿≥0.99 / 黄0.95~0.99 / 红&lt;0.95, 行点击跳转 L2 该层。'
-        '⚠ 黄色辅助告警 = 首次 cos_sim &lt; 0.99 的层 (累计缓慢下降, 非根因)。</p><div id="l1"></div><div id="l1legend"></div>'
-        '<div id="l1table" style="margin-top:12px"></div></section>'
-        '<section id="l2-section"><h2>③ L2 subgraph 反事实诊断</h2>'
-        '<p class="sec-desc">柱状图只展示 Patch Recovery（高=好）；SelfRotErr / RotBErr 使用独立表格与各自阈值，避免把方向不同的指标混在同一比例尺。<b style="color:var(--good)">绿框=误差边界 (best_repair_point, coarse 子图)</b>'
-        ' · <b style="color:var(--bad)">红框=根因算子 (source_candidate, fine 定位)</b>'
-        ' · <span class="legend-chip" style="background:var(--deg)"></span>橙色=W4 降级量化 (W4A8_DYNAMIC/W4A4_DYNAMIC 等);'
-        ' 可点击 ❓ 查看公式与解读。</p>'
-        '<div id="l2"></div></section>'
-        '<section id="logits-section"><h2>④ Logits 对比可视化</h2>'
-        '<p class="sec-desc">散点 (ref vs quant) · top-k 并排柱 (Position 选择器切换) · token-wise 折线+KL · 分布直方图。Prompt prefill 与真实 decode step 会明确分开标注。</p>'
-        '<div id="logits"></div></section>'
-        '<section id="badcase-section"><h2>⑤ 生成输出对比</h2>'
-        '<p class="sec-desc">同一输入下 Ref / Quant 的端到端生成结果、逐 Token 匹配率、首个分歧位置以及乱码/复读/NaN 信号。该区块回答最终行为是否已经分叉。</p>'
-        '<div id="badcase"></div></section>'
-        '<div class="legend-row">'
-        '<span><span class="legend-chip" style="background:var(--ref)"></span>ref</span>'
-        '<span><span class="legend-chip" style="background:var(--quant)"></span>quant</span>'
-        '<span><span class="legend-chip" style="background:var(--good)"></span>对齐/好</span>'
-        '<span><span class="legend-chip" style="background:var(--bad)"></span>发散/坏</span>'
-        '<span><span class="legend-chip" style="background:var(--deg)"></span>DYNAMIC 降级量化</span>'
-        '<span style="color:var(--muted)">INVALID_RUN 下排名仅供参考</span></div>'
-        '<div id="helpModal" class="modal-ov" role="dialog" aria-modal="true" aria-hidden="true" aria-label="指标说明" onclick="__closeModal()"><div class="modal" '
-        'onclick="event.stopPropagation()"><button type="button" class="close" aria-label="关闭指标说明" onclick="__closeModal()">✕</button>'
-        '<div id="helpBody"></div></div></div>'
-    )
-
-    if sidebar_info is not None:
-        # --- 有兄弟报告: 双列布局 (左侧边栏 + 右侧主内容) ---
-        sidebar_entries, all_data, current_idx = sidebar_info
-        all_data_blob = _embed_json_safe(all_data)
-        sidebar_blob = _embed_json_safe(sidebar_entries)
-
-        # JS: let R (可变) + switchReport + renderSidebar
-        index_js = _V2_JS.replace("const R = window.__REPORT__;", "let R;")
-        index_js = index_js.replace(
-            'if(document.readyState!=="loading")boot();else document.addEventListener("DOMContentLoaded",boot);\n})();',
-            'window.__switchReport=function(idx){'
-            'R=window.__REPORTS__[idx];'
-            'document.querySelectorAll(".sidebar-item").forEach(function(e,i){'
-            'e.classList.toggle("active",i===idx);});'
-            'boot();};'
-            'function renderSidebar(){'
-            'var sb=document.getElementById("sidebar-list");'
-            'var h="";'
-            'window.__SIDEBAR__.forEach(function(r,i){'
-            'var st=r.run_status||"—";'
-            'var bc=st.indexOf("SUCCESS")>=0?"good":st.indexOf("INVALID")>=0?"bad":(st.indexOf("PARTIAL")>=0||st.indexOf("INCONCLUSIVE")>=0)?"warn":"na";'
-            'var mode=(r.run_mode||"REPORT").toUpperCase();var mc="mode-"+mode.toLowerCase();'
-            'var m="";'
-            'if(r.first_div!==null&&r.first_div!==undefined)m+="<span>候选 L"+r.first_div+"</span>";'
-            'if(r.scope==="weight_plus_activation_qdq")m+="<span>W + ACT</span>";'
-            'else if(r.scope==="weight_only")m+="<span>WEIGHT</span>";'
-            'if(r.token_rate!==null&&r.token_rate!==undefined)m+="<span>"+(r.token_rate*100).toFixed(0)+"% match</span>";'
-            'if(r.logits_positions>0)m+="<span>"+r.logits_positions+" logits</span>";'
-            'h+="<div class=\\"sidebar-item\\" data-idx=\\""+i+"\\" onclick=\\"__switchReport("+i+")\\" oncontextmenu=\\"return __openHistoryMenu(event,"+i+")\\">"'
-            '+"<div class=\\"si-ts\\">"+r.ts+"</div>"'
-            '+"<div class=\\"si-model\\">"+esc(r.model_name)+"</div>"'
-            '+"<div class=\\"si-meta\\"><span class=\\"si-badge mode "+mc+"\\">"+mode+"</span><span class=\\"si-badge "+bc+"\\">"+st+"</span>"+m+"</div>"'
-            '+"</div>";});'
-            'sb.innerHTML=h;}'
-            'renderSidebar();'
-            + _HISTORY_MENU_JS +
-            'if(document.readyState!=="loading")window.__switchReport(' + str(current_idx) + ');'
-            'else document.addEventListener("DOMContentLoaded",function(){window.__switchReport(' + str(current_idx) + ');});\n})();'
-        )
-
-        body = (
-            '<div class="layout">'
-            '<div class="sidebar"><div class="sidebar-brand"><span class="brand-mark">AB</span>'
-            '<div>acc_bench<small>report archive</small></div></div>'
-            '<h2>历史报告<span class="sidebar-delete-hint">右键删除</span></h2><div id="sidebar-list"></div></div>'
-            '<div class="main-area"><div class="wrap">'
-            + body_sections
-            + '</div></div></div>' + _HISTORY_MENU_HTML
-        )
-
-        html_doc = (
-            "<!doctype html><html lang='zh'><head><meta charset='utf-8'>"
-            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-            f"<title>{html.escape(title)}</title>"
-            f"<style>{_V2_CSS}{_SIDEBAR_CSS}</style></head><body>"
-            + body
-            + f"<script type='application/json' id='reports-data'>{all_data_blob}</script>"
-            + f"<script type='application/json' id='sidebar-data'>{sidebar_blob}</script>"
-            + "<script>window.__REPORTS__=JSON.parse(document.getElementById('reports-data').textContent);"
-            + "window.__SIDEBAR__=JSON.parse(document.getElementById('sidebar-data').textContent);"
-            + "window.__REPORT__=window.__REPORTS__[" + str(current_idx) + "];</script>"
-            + f"<script>{index_js}</script></body></html>"
-        )
+    sidebar = _scan_sibling_reports(output_path, report_data, compact_data)
+    if sidebar is None:
+        html_doc = _workspace_html(compact_data, title=ov.model_name, timestamp=ts)
     else:
-        # --- 无兄弟报告: 单列布局 (原样) ---
-        html_doc = (
-            "<!doctype html><html lang='zh'><head><meta charset='utf-8'>"
-            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-            f"<title>{html.escape(title)}</title>"
-            f"<style>{_V2_CSS}</style></head><body><div class='wrap'>"
-            + body_sections
-            + f"</div><script type='application/json' id='report-data'>{json_blob}</script>"
-            f"<script>window.__REPORT__=JSON.parse(document.getElementById('report-data').textContent);</script>"
-            f"<script>{_V2_JS}</script></body></html>"
-        )
+        entries, reports, idx = sidebar
+        html_doc = _workspace_html(reports, title=ov.model_name, entries=entries, current=idx)
 
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(html_doc)
@@ -2235,114 +2119,8 @@ def generate_index_html(reports_dir: str, output_path: Optional[str] = None) -> 
         _update_latest_report_link(output_path)
         return output_path
 
-    # Build sidebar + main area HTML
-    # Embed all reports' full data as JSON array
-    all_data = [r["full_data"] for r in runs]
-    # Remove full_data from sidebar entries (keep only summary)
-    sidebar_entries = [{k: v for k, v in r.items() if k != "full_data"} for r in runs]
-    json_blob = _embed_json_safe(all_data)
-    sidebar_blob = _embed_json_safe(sidebar_entries)
-
-    # Product report and history index share one visual/sidebar system.
-    sidebar_css = _SIDEBAR_CSS
-
-    # Modified JS: let R instead of const, switchReport function
-    # Replace 'const R = window.__REPORT__;' with 'let R;'
-    index_js = _V2_JS.replace("const R = window.__REPORT__;", "let R;")
-    # Replace the auto-boot with switchReport
-    index_js = index_js.replace(
-        'if(document.readyState!=="loading")boot();else document.addEventListener("DOMContentLoaded",boot);\n})();',
-        'window.__switchReport=function(idx){'
-        'R=window.__REPORTS__[idx];'
-        'document.getElementById("run-title").textContent=R.overview?.model_name||"—";'
-        'document.getElementById("run-ts").textContent=window.__SIDEBAR__[idx]?.ts||"";'
-        'document.querySelectorAll(".sidebar-item").forEach(function(e,i){'
-        'e.classList.toggle("active",i===idx);});'
-        'boot();};'
-        'function renderSidebar(){'
-        'var sb=document.getElementById("sidebar-list");'
-        'var html="";'
-        'window.__SIDEBAR__.forEach(function(r,i){'
-        'var st=r.run_status||"—";'
-        'var bc=st.indexOf("SUCCESS")>=0?"good":st.indexOf("INVALID")>=0?"bad":(st.indexOf("PARTIAL")>=0||st.indexOf("INCONCLUSIVE")>=0)?"warn":"na";'
-        'var mode=(r.run_mode||"REPORT").toUpperCase();var mc="mode-"+mode.toLowerCase();'
-        'var metrics="";'
-        'if(r.first_div!==null&&r.first_div!==undefined)metrics+="<span>候选 L"+esc(r.first_div)+"</span>";'
-        'if(r.scope==="weight_plus_activation_qdq")metrics+="<span>W + ACT</span>";'
-        'else if(r.scope==="weight_only")metrics+="<span>WEIGHT</span>";'
-        'if(r.token_rate!==null&&r.token_rate!==undefined)metrics+="<span>"+esc((r.token_rate*100).toFixed(0))+"% match</span>";'
-        'if(r.logits_positions>0)metrics+="<span>"+esc(r.logits_positions)+" logits</span>";'
-        'html+="<div class=\\"sidebar-item\\" data-idx=\\""+i+"\\" onclick=\\"__switchReport("+i+")\\" oncontextmenu=\\"return __openHistoryMenu(event,"+i+")\\">"'
-        '+"<div class=\\"si-ts\\">"+r.ts+"</div>"'
-        '+"<div class=\\"si-model\\">"+esc(r.model_name)+"</div>"'
-        '+"<div class=\\"si-meta\\"><span class=\\"si-badge mode "+mc+"\\">"+mode+"</span><span class=\\"si-badge "+bc+"\\">"+st+"</span>"+metrics+"</div>"'
-        '+"</div>";});'
-        'sb.innerHTML=html;}'
-        'renderSidebar();'
-        + _HISTORY_MENU_JS +
-        'if(document.readyState!=="loading")window.__switchReport(0);'
-        'else document.addEventListener("DOMContentLoaded",function(){window.__switchReport(0);});\n})();'
-    )
-
-    body = (
-        '<div class="layout">'
-        '<div class="sidebar"><div class="sidebar-brand"><span class="brand-mark">AB</span>'
-        '<div>acc_bench<small>report archive</small></div></div>'
-        '<h2>历史报告<span class="sidebar-delete-hint">右键删除</span></h2><div id="sidebar-list"></div></div>'
-        '<div class="main-area"><div class="wrap">'
-        '<div class="topbar"><div class="report-kicker"><span class="brand-mark">AB</span>'
-        '<span>ACC BENCH / ALIGNMENT REPORT</span></div><h1>精度对齐报告</h1>'
-        '<span class="ts" id="run-title">—</span>'
-        '<span class="ts" id="run-ts" style="margin-left:8px"></span>'
-        '<div class="accent-line"></div></div>'
-        '<div class="nav">'
-        '<a href="#overview-section" data-target="overview-section">概览</a>'
-        '<a href="#l1-section" data-target="l1-section">L1 逐层</a>'
-        '<a href="#l2-section" data-target="l2-section">L2 子图</a>'
-        '<a href="#logits-section" data-target="logits-section">Logits</a>'
-        '<a href="#badcase-section" data-target="badcase-section">生成对比</a>'
-        '</div>'
-        '<section id="overview-section"><h2>① 概览 — 一屏结论</h2>'
-        '<p class="sec-desc">先确认本次比较口径，再查看模型/设备、定界结论、L1 候选层、L2 误差边界与根因嫌疑。</p>'
-        '<div id="overview"></div></section>'
-        '<section id="l1-section"><h2>② L1 逐层对比</h2>'
-        '<p class="sec-desc">比较每个 decoder block 的输出 hidden state；数值包含截至该层的累计误差，并不等于该层权重自身误差。默认显示首个诊断候选层。</p>'
-        '<div id="l1"></div><div id="l1legend"></div>'
-        '<div id="l1table" style="margin-top:12px"></div></section>'
-        '<section id="l2-section"><h2>③ L2 subgraph 反事实诊断</h2>'
-        '<p class="sec-desc">柱状图仅展示 Patch Recovery；SelfRotErr / RotBErr 使用独立指标表。</p>'
-        '<div id="l2"></div></section>'
-        '<section id="logits-section"><h2>④ Logits 对比可视化</h2>'
-        '<p class="sec-desc">散点 · top-k 并排柱 · token-wise 折线+KL · 分布直方图；Prompt prefill 与 decode step 分开标注。</p>'
-        '<div id="logits"></div></section>'
-        '<section id="badcase-section"><h2>⑤ 生成输出对比</h2>'
-        '<p class="sec-desc">同一输入下 Ref / Quant 的端到端生成结果、Token 分歧和退化信号。</p>'
-        '<div id="badcase"></div></section>'
-        '<div class="legend-row">'
-        '<span><span class="legend-chip" style="background:var(--ref)"></span>ref</span>'
-        '<span><span class="legend-chip" style="background:var(--quant)"></span>quant</span>'
-        '<span><span class="legend-chip" style="background:var(--good)"></span>对齐</span>'
-        '<span><span class="legend-chip" style="background:var(--bad)"></span>发散</span>'
-        '</div>'
-        '<div id="helpModal" class="modal-ov" role="dialog" aria-modal="true" aria-hidden="true" aria-label="指标说明" onclick="__closeModal()"><div class="modal" '
-        'onclick="event.stopPropagation()"><button type="button" class="close" aria-label="关闭指标说明" onclick="__closeModal()">✕</button>'
-        '<div id="helpBody"></div></div></div>'
-        '</div></div></div>' + _HISTORY_MENU_HTML
-    )
-
-    html_doc = (
-        "<!doctype html><html lang='zh'><head><meta charset='utf-8'>"
-        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<title>acc_bench 历史报告</title>"
-        f"<style>{_V2_CSS}{sidebar_css}</style></head><body>"
-        + body
-        + f"<script type='application/json' id='reports-data'>{json_blob}</script>"
-        + f"<script type='application/json' id='sidebar-data'>{sidebar_blob}</script>"
-        + "<script>window.__REPORTS__=JSON.parse(document.getElementById('reports-data').textContent);"
-        + "window.__SIDEBAR__=JSON.parse(document.getElementById('sidebar-data').textContent);"
-        + "window.__REPORT__=window.__REPORTS__[0];</script>"
-        + f"<script>{index_js}</script></body></html>"
-    )
+    entries = [{k: v for k, v in r.items() if k != "full_data"} for r in runs]
+    html_doc = _workspace_html([r["full_data"] for r in runs], entries=entries)
 
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(html_doc)

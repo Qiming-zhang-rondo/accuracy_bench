@@ -3,672 +3,344 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="acc_bench 交互式命令生成器与 CLI 参数指南">
-  <title>acc_bench · 命令生成器</title>
+  <meta name="description" content="Accuracy Bench 交互式命令生成器与 CLI 参数指南">
+  <title>Accuracy Bench · 新建诊断任务</title>
   <style>
     :root {
-      --ink: #17202b;
-      --muted: #66717f;
-      --paper: #f4f1ea;
-      --card: #fffdf8;
-      --line: #d9d4c9;
-      --navy: #112b3a;
-      --navy-2: #173f51;
-      --mint: #96e6c3;
-      --mint-dark: #176b55;
-      --amber: #ffcb74;
-      --danger: #a53939;
-      --shadow: 0 18px 45px rgba(17, 43, 58, 0.09);
-      --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
-      --sans: Inter, "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
-    }
-
-    * { box-sizing: border-box; }
-    html { scroll-behavior: smooth; }
-    body {
-      margin: 0;
-      color: var(--ink);
-      background:
-        linear-gradient(rgba(17, 43, 58, 0.035) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(17, 43, 58, 0.035) 1px, transparent 1px),
-        var(--paper);
-      background-size: 32px 32px;
-      font-family: var(--sans);
-      line-height: 1.6;
-    }
-
-    button, input, select, textarea { font: inherit; }
-    button { cursor: pointer; }
-    a { color: inherit; }
-
-    .topbar {
-      position: sticky;
-      top: 0;
-      z-index: 20;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 20px;
-      min-height: 58px;
-      padding: 10px clamp(20px, 5vw, 72px);
-      color: #fff;
-      background: rgba(17, 43, 58, 0.96);
-      border-bottom: 1px solid rgba(255, 255, 255, 0.12);
-      backdrop-filter: blur(14px);
-    }
-
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 11px;
-      font-weight: 800;
-      letter-spacing: -0.02em;
-    }
-
-    .brand-mark {
-      display: grid;
-      place-items: center;
-      width: 31px;
-      height: 31px;
-      color: var(--navy);
-      background: var(--mint);
-      border-radius: 9px;
-      font-family: var(--mono);
-      font-size: 13px;
-      box-shadow: inset 0 0 0 1px rgba(255,255,255,.45);
-    }
-
-    .topnav { display: flex; gap: 6px; }
-    .topnav a {
-      padding: 7px 11px;
-      color: #d7e4e9;
-      border-radius: 8px;
-      text-decoration: none;
-      font-size: 13px;
-    }
-    .topnav a:hover, .topnav a:focus-visible {
-      color: #fff;
-      background: rgba(255,255,255,.1);
-      outline: none;
-    }
-
-    .hero {
-      color: #fff;
-      background: var(--navy);
-      overflow: hidden;
-    }
-
-    .hero-inner {
-      position: relative;
-      width: min(1180px, calc(100% - 40px));
-      margin: 0 auto;
-      padding: clamp(62px, 8vw, 104px) 0 clamp(82px, 10vw, 126px);
-    }
-
-    .hero-inner::after {
-      content: "L1";
-      position: absolute;
-      right: -24px;
-      bottom: -102px;
-      color: rgba(150, 230, 195, 0.08);
-      font-family: var(--mono);
-      font-size: clamp(220px, 30vw, 420px);
-      font-weight: 900;
-      line-height: 1;
-      pointer-events: none;
-    }
-
-    .eyebrow {
-      display: inline-flex;
-      align-items: center;
-      gap: 9px;
-      margin: 0 0 20px;
-      color: var(--mint);
-      font-family: var(--mono);
-      font-size: 12px;
-      font-weight: 700;
-      letter-spacing: .12em;
-      text-transform: uppercase;
-    }
-    .eyebrow::before {
-      content: "";
-      width: 30px;
-      height: 2px;
-      background: currentColor;
-    }
-
-    h1, h2, h3, p { margin-top: 0; }
-    h1 {
-      position: relative;
-      z-index: 1;
-      max-width: 820px;
-      margin-bottom: 22px;
-      font-size: clamp(42px, 6.8vw, 78px);
-      line-height: 1.06;
-      letter-spacing: -0.055em;
-    }
-    .hero-copy {
-      position: relative;
-      z-index: 1;
-      max-width: 700px;
-      margin-bottom: 0;
-      color: #c9d8de;
-      font-size: clamp(16px, 2vw, 20px);
-    }
-
-    main {
-      width: min(1180px, calc(100% - 40px));
-      margin: -44px auto 90px;
-      position: relative;
-      z-index: 3;
-    }
-
-    .builder {
-      display: grid;
-      grid-template-columns: minmax(0, 1.15fr) minmax(360px, .85fr);
-      overflow: hidden;
-      background: var(--card);
-      border: 1px solid rgba(17,43,58,.12);
-      border-radius: 22px;
-      box-shadow: var(--shadow);
-    }
-
-    .form-pane { padding: clamp(24px, 4vw, 44px); }
-    .result-pane {
-      min-width: 0;
-      padding: clamp(24px, 4vw, 40px);
-      color: #e9f1f4;
-      background: var(--navy-2);
-      border-left: 1px solid rgba(255,255,255,.08);
-    }
-
-    .section-kicker {
-      margin-bottom: 7px;
-      color: var(--mint-dark);
-      font-family: var(--mono);
-      font-size: 12px;
-      font-weight: 800;
-      letter-spacing: .1em;
-      text-transform: uppercase;
-    }
-    .result-pane .section-kicker { color: var(--mint); }
-
-    h2 {
-      margin-bottom: 9px;
-      font-size: clamp(27px, 3.5vw, 39px);
-      line-height: 1.16;
-      letter-spacing: -.035em;
-    }
-    .lede {
-      margin-bottom: 28px;
-      color: var(--muted);
-    }
-
-    .preset-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      margin-bottom: 30px;
-    }
-    .preset {
-      padding: 7px 11px;
-      color: var(--navy);
-      background: transparent;
-      border: 1px solid #b8c4c5;
-      border-radius: 999px;
-      font-size: 12px;
-      font-weight: 700;
-    }
-    .preset:hover, .preset:focus-visible {
-      background: #e2f7ec;
-      border-color: var(--mint-dark);
-      outline: none;
-    }
-
-    .form-section {
-      padding-top: 24px;
-      margin-top: 24px;
-      border-top: 1px solid var(--line);
-    }
-    .form-section:first-of-type {
-      padding-top: 0;
-      margin-top: 0;
-      border-top: 0;
-    }
-    .form-section h3 {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      margin-bottom: 17px;
-      font-size: 16px;
-    }
-    .step {
-      display: inline-grid;
-      place-items: center;
-      width: 25px;
-      height: 25px;
-      color: #fff;
-      background: var(--navy);
-      border-radius: 50%;
-      font-family: var(--mono);
-      font-size: 11px;
-    }
-
-    .grid-2, .grid-3 {
-      display: grid;
-      gap: 15px;
-    }
-    .grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-    .wide { grid-column: 1 / -1; }
-
-    label {
-      display: block;
-      margin-bottom: 6px;
-      color: #394451;
-      font-size: 12px;
-      font-weight: 750;
-    }
-    .optional {
-      color: #87909b;
-      font-weight: 500;
-    }
-    input, select, textarea {
-      width: 100%;
-      color: var(--ink);
-      background: #fff;
-      border: 1px solid #c8c4ba;
-      border-radius: 9px;
-      outline: none;
-      transition: border-color .15s, box-shadow .15s;
-    }
-    input, select { height: 43px; padding: 0 12px; }
-    textarea { min-height: 92px; padding: 10px 12px; resize: vertical; }
-    input:focus, select:focus, textarea:focus {
-      border-color: var(--mint-dark);
-      box-shadow: 0 0 0 3px rgba(23,107,85,.12);
-    }
-    input:disabled, select:disabled {
-      color: #707984;
-      background: #ece9e2;
-      cursor: not-allowed;
-    }
-    .hint {
-      display: block;
-      margin-top: 5px;
-      color: #7c8691;
-      font-size: 11px;
-      line-height: 1.45;
-    }
-    input.invalid, select.invalid, textarea.invalid {
-      border-color: #c94d4d;
-      box-shadow: 0 0 0 3px rgba(201,77,77,.1);
-    }
-    .validation-message {
-      display: block;
-      margin-top: 5px;
-      color: #b93838;
-      font-size: 11px;
-      line-height: 1.4;
-    }
-    .mode-note {
-      padding: 12px 14px;
-      color: #28433f;
-      background: #e7f6ee;
-      border: 1px solid #b7ddca;
-      border-radius: 10px;
-      font-size: 12px;
-      line-height: 1.55;
-    }
-    .mode-note strong { color: var(--navy); }
-
-    .advanced {
-      margin-top: 20px;
-      border: 1px solid var(--line);
-      border-radius: 10px;
-      background: #faf8f3;
-    }
-    .advanced summary {
-      padding: 12px 14px;
-      font-size: 13px;
-      font-weight: 750;
-      cursor: pointer;
-    }
-    .advanced-body { padding: 4px 14px 16px; }
-
-    .recommendation {
-      padding: 14px;
-      margin: 22px 0;
-      color: #d9e7eb;
-      background: rgba(255,255,255,.06);
-      border: 1px solid rgba(255,255,255,.12);
-      border-radius: 12px;
-    }
-    .recommendation strong {
-      display: block;
-      margin-bottom: 4px;
-      color: #fff;
-      font-size: 14px;
-    }
-    .recommendation p {
-      margin-bottom: 0;
-      font-size: 13px;
-    }
-    .recommend-actions {
-      display: flex;
-      align-items: center;
-      gap: 9px;
-      margin-top: 12px;
-    }
-    .apply-recommend {
-      padding: 7px 10px;
-      color: var(--navy);
-      background: var(--mint);
-      border: 0;
-      border-radius: 7px;
-      font-size: 11px;
-      font-weight: 800;
-    }
-    .apply-recommend:hover, .apply-recommend:focus-visible {
-      background: #b2f2d5;
-      outline: none;
-    }
-    .preflight-summary {
-      padding: 10px 12px;
-      margin: 0 0 14px;
-      color: #dce8ec;
-      background: rgba(255,255,255,.06);
-      border: 1px solid rgba(255,255,255,.12);
-      border-radius: 9px;
-      font-size: 12px;
-      font-weight: 750;
-    }
-    .preflight-summary.ok {
-      color: #c8f4dc;
-      border-color: rgba(150,230,195,.38);
-      background: rgba(150,230,195,.09);
-    }
-    .preflight-summary.error {
-      color: #ffd0d0;
-      border-color: rgba(255,139,139,.4);
-      background: rgba(255,139,139,.08);
-    }
-
-    .status-list {
-      display: grid;
-      gap: 8px;
-      margin: 0 0 20px;
-      padding: 0;
-      list-style: none;
-    }
-    .status-list li {
-      display: flex;
-      gap: 8px;
-      color: #c9d8de;
-      font-size: 12px;
-    }
-    .status-list li::before {
-      content: "•";
-      color: var(--amber);
-      font-weight: 900;
-    }
-    .status-list li.ok::before { color: var(--mint); }
-    .status-list li.error { color: #ffd0d0; }
-    .status-list li.error::before { color: #ff8b8b; }
-
-    .command-wrap {
-      overflow: hidden;
-      border: 1px solid rgba(255,255,255,.14);
-      border-radius: 13px;
-      background: #0b202b;
-    }
-    .command-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      padding: 10px 12px;
-      color: #aebfc5;
-      border-bottom: 1px solid rgba(255,255,255,.1);
-      font-family: var(--mono);
-      font-size: 11px;
-    }
-    .dots { display: inline-flex; gap: 5px; }
-    .dots i {
-      display: block;
-      width: 7px;
-      height: 7px;
-      background: #506974;
-      border-radius: 50%;
-    }
-    .copy {
-      padding: 6px 10px;
-      color: var(--navy);
-      background: var(--mint);
-      border: 0;
-      border-radius: 7px;
-      font-size: 11px;
-      font-weight: 800;
-    }
-    .copy:hover, .copy:focus-visible { background: #b2f2d5; outline: none; }
-    .copy:disabled {
-      color: #71818a;
-      background: #c2ccd0;
-      cursor: not-allowed;
-    }
-    pre {
-      max-height: 520px;
-      margin: 0;
-      padding: 18px;
-      overflow: auto;
-      color: #eef7f9;
-      font: 12px/1.75 var(--mono);
-      white-space: pre-wrap;
-      overflow-wrap: anywhere;
-    }
-
-    .result-note {
-      margin: 17px 0 0;
-      color: #aebfc5;
-      font-size: 11px;
-    }
-    code {
-      padding: .15em .35em;
-      color: #174f42;
-      background: #e3f3eb;
-      border-radius: 4px;
-      font-family: var(--mono);
-      font-size: .92em;
-    }
-    .result-pane code, .dark-card code {
-      color: var(--mint);
-      background: rgba(150,230,195,.1);
-    }
-
-    .content-section { padding-top: 92px; }
-    .section-header {
-      display: flex;
-      align-items: end;
-      justify-content: space-between;
-      gap: 30px;
-      margin-bottom: 28px;
-    }
-    .section-header p {
-      max-width: 560px;
-      margin-bottom: 4px;
-      color: var(--muted);
-    }
-
-    .mode-grid {
-      display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 14px;
-    }
-    .mode-card {
-      min-height: 180px;
-      padding: 20px;
-      background: var(--card);
-      border: 1px solid var(--line);
-      border-radius: 14px;
-      box-shadow: 0 8px 24px rgba(17,43,58,.05);
-    }
-    .mode-card .tag {
-      display: inline-block;
-      margin-bottom: 18px;
-      color: var(--mint-dark);
-      font-family: var(--mono);
-      font-size: 11px;
-      font-weight: 800;
-    }
-    .mode-card h3 { margin-bottom: 7px; font-size: 17px; }
-    .mode-card p { margin: 0; color: var(--muted); font-size: 13px; }
-
-    .boundary-grid {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 14px;
-    }
-    .dark-card {
-      padding: 22px;
-      color: #dce9ed;
-      background: var(--navy);
-      border-radius: 14px;
-    }
-    .dark-card h3 { color: #fff; font-size: 16px; }
-    .dark-card p { margin: 0; color: #b7c9cf; font-size: 13px; }
-
-    .params-toolbar {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      padding: 14px;
-      background: var(--card);
-      border: 1px solid var(--line);
-      border-bottom: 0;
-      border-radius: 14px 14px 0 0;
-    }
-    .params-toolbar input { max-width: 420px; }
-    #paramCount { color: var(--muted); font-size: 12px; }
-    .table-wrap {
-      overflow: auto;
-      background: var(--card);
-      border: 1px solid var(--line);
-      border-radius: 0 0 14px 14px;
-    }
-    table {
-      width: 100%;
-      min-width: 850px;
-      border-collapse: collapse;
-      font-size: 13px;
-    }
-    th, td {
-      padding: 13px 15px;
-      text-align: left;
-      vertical-align: top;
-      border-bottom: 1px solid #e8e4dc;
-    }
-    th {
-      color: #48535e;
-      background: #f3f0e9;
-      font-size: 11px;
-      letter-spacing: .05em;
-      text-transform: uppercase;
-    }
-    tr:last-child td { border-bottom: 0; }
-    tbody tr:hover { background: #f6fbf8; }
-    td:first-child { width: 210px; }
-    td:nth-child(2) { width: 150px; color: var(--muted); }
-    td code { white-space: nowrap; }
-
-    footer {
-      padding: 34px 20px;
-      color: #a9bcc3;
-      background: var(--navy);
-      text-align: center;
-      font-size: 12px;
-    }
-
-    .hidden { display: none !important; }
-
-    @media (max-width: 980px) {
-      .builder { grid-template-columns: 1fr; }
-      .result-pane { border-left: 0; border-top: 1px solid rgba(255,255,255,.08); }
-      .mode-grid { grid-template-columns: repeat(2, 1fr); }
-      .boundary-grid { grid-template-columns: 1fr; }
-    }
-    @media (max-width: 680px) {
-      .topbar { align-items: flex-start; }
-      .topnav { display: none; }
-      main, .hero-inner { width: min(100% - 24px, 1180px); }
-      .hero-inner { padding-top: 50px; }
-      .grid-2, .grid-3 { grid-template-columns: 1fr; }
-      .mode-grid { grid-template-columns: 1fr; }
-      .section-header { display: block; }
-      .params-toolbar { align-items: stretch; flex-direction: column; }
-      .params-toolbar input { max-width: none; }
-    }
-    @media (prefers-reduced-motion: reduce) {
-      html { scroll-behavior: auto; }
-      * { transition: none !important; }
-    }
+      --navy:#101c30; --ink:#14263d; --muted:#5b6c80; --teal:#087e70;
+      --border:#dbe3eb; --line:#e8edf3; --accent-bg:#edf9f6; --paper:#f3f6fa;
+      --danger:#b23743; --amber:#97550e; --card:#fff;
+      --shadow:0 1px 3px rgba(17,38,62,.035),0 4px 12px rgba(17,38,62,.025);
+      --mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace;
+      --sans:Inter,-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+    }
+    * { box-sizing:border-box; }
+    html { scroll-padding-top:80px; }
+    body { margin:0; color:var(--ink); background:var(--paper); font:14px/1.55 var(--sans); }
+    h1,h2,h3,p,ul,pre { margin:0; }
+    input,select,textarea,button { font:inherit; color:inherit; }
+    button { border:0; background:none; cursor:pointer; padding:0; }
+    button:disabled { cursor:not-allowed; }
+    button:focus-visible,a:focus-visible,summary:focus-visible { outline:3px solid #479eec; outline-offset:3px; }
+    summary { cursor:pointer; }
+    a { color:inherit; text-decoration:none; }
+    svg { flex:none; height:18px; width:18px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; }
+    code { color:#096b60; background:#e7f5f2; padding:2px 4px; border-radius:4px; font: .94em var(--mono); }
+    .hidden,[hidden] { display:none !important; }
+    .container,main { width:min(1300px,calc(100% - 80px)); margin:auto; }
+    .topbar { position:sticky; top:0; z-index:20; color:#fff; background:var(--navy); }
+    .topbar .container,.brand,.topnav,.private,.topnav a,.title-row,.compact-btn,.section-title,.map-label,
+    .command-head,.cmd-action,.head-actions,.device-legend,.result-label,.preset-row summary { display:flex; align-items:center; }
+    .topbar .container { height:60px; gap:46px; }
+    .brand { gap:10px; font-size:18px; font-weight:700; letter-spacing:-.45px; }
+    .brand svg { color:#68e1cc; width:29px; height:29px; }
+    .topnav { gap:26px; height:100%; }
+    .topnav a { height:100%; position:relative; color:#bac8d9; font-size:13px; font-weight:500; }
+    .topnav a[aria-current],.topnav a:hover { color:white; }
+    .topnav a[aria-current]::after { content:""; position:absolute; inset:auto 0 0; background:#56cbb6; height:3px; border-radius:3px 3px 0 0; }
+    .private { margin-left:auto; gap:7px; color:#c4d5e2; font-size:12px; }
+    .private svg { width:15px; color:#76d2bf; }
+    .title-row { justify-content:space-between; margin:28px 0 18px; gap:12px; }
+    h1 { font-weight:700; letter-spacing:-.45px; font-size:25px; line-height:1.3; }
+    .title-row p,.section-header p { color:var(--muted); margin-top:5px; font-size:13px; }
+    .compact-btn,.preset-row summary { font-size:13px; gap:8px; background:#fff; border:1px solid #cfd9e4; border-radius:8px; padding:8px 13px; font-weight:550; white-space:nowrap; box-shadow:var(--shadow); }
+    .compact-btn:hover,.preset-row summary:hover,.preset-row[open] summary { color:var(--teal); border-color:#7fb8af; }
+    .preset-row { position:relative; z-index:10; }
+    summary::-webkit-details-marker { display:none; }
+    .preset-row summary svg:last-child { height:14px; width:14px; }
+    .preset-list { position:absolute; top:calc(100% + 8px); right:0; background:white; box-shadow:0 10px 28px #10294420; padding:5px; border:1px solid var(--border); border-radius:10px; width:min(290px,92vw); max-height:65vh; overflow:auto; }
+    .preset { display:flex; gap:12px; text-align:left; padding:10px 12px; width:100%; font-size:13px; font-weight:550; align-items:center; border-radius:6px; }
+    .preset span { color:var(--muted); margin-left:auto; font-size:12px; font-weight:400; }
+    .preset:hover { background:var(--accent-bg); color:var(--teal); }
+    .modes { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:12px; margin-bottom:22px; }
+    .mode-choice { text-align:left; border:1px solid var(--border); box-shadow:var(--shadow); border-radius:11px; background:white; transition:background .15s,border-color .15s; min-width:0; position:relative; padding:15px 16px; }
+    .mode-choice .mode-label { display:flex; align-items:center; gap:8px; font-size:15px; font-weight:650; }
+    .mode-choice .mode-description { display:block; color:var(--muted); font-size:12px; margin-top:6px; }
+    .mode-choice svg { color:#506882; width:19px; height:19px; }
+    .mode-choice:not(:disabled):hover { border-color:#75b9b0; }
+    .mode-choice[aria-pressed=true] { background:var(--accent-bg); color:#056b5e; border-color:var(--teal); box-shadow:inset 0 0 0 .5px var(--teal); }
+    .mode-choice[aria-pressed=true] svg { color:var(--teal); }
+    .mode-choice[aria-pressed=true] .mode-description { color:#356c65; }
+    .mode-choice .selected { display:none; }
+    .mode-choice[aria-pressed=true] .selected { display:block; position:absolute; right:14px; top:17px; color:#fff; border-radius:50%; background:var(--teal); width:16px; height:16px; stroke-width:2.4; }
+    .mode-choice:disabled:not([aria-pressed=true]) { opacity:.55; }
+    .mode-native { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+    .builder { display:grid; grid-template-columns:minmax(0,1.32fr) minmax(400px,1fr); gap:22px; align-items:start; }
+    .form-pane,.result-pane { display:grid; gap:18px; min-width:0; }
+    .result-pane { position:sticky; top:80px; }
+    .form-section,.checks,.mode-card,.dark-card,.command-wrap { background:var(--card); border:1px solid var(--border); border-radius:13px; box-shadow:var(--shadow); min-width:0; }
+    .form-section { padding:20px 24px 23px; }
+    .section-title { gap:10px; padding-bottom:15px; margin-bottom:18px; border-bottom:1px solid var(--line); }
+    .section-title svg { color:var(--teal); width:20px; height:20px; }
+    h2 { font-size:17px; letter-spacing:-.2px; font-weight:650; line-height:1.4; }
+    .context { margin-left:auto; font-size:12px; color:var(--muted); font-weight:400; text-align:right; }
+    .grid-2,.grid-3 { display:grid; gap:16px; }
+    .grid-2 { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .grid-3 { grid-template-columns:repeat(3,minmax(0,1fr)); }
+    .wide { grid-column:1 / -1; }
+    label { display:block; color:#253b54; font-size:13px; margin-bottom:6px; font-weight:550; }
+    label.required::after { content:" *"; color:var(--danger); }
+    .optional { color:#718195; font-size:12px; font-weight:400; margin-left:4px; }
+    input,select,textarea { display:block; width:100%; color:var(--ink); outline:none; border:1px solid #ccd7e3; border-radius:7px; background:#fff; font-size:13px; transition:border-color .15s,box-shadow .15s; }
+    input,select { height:40px; padding:0 12px; text-overflow:ellipsis; }
+    select { appearance:none; padding-right:32px; background:no-repeat right 12px center/14px url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' fill='none' stroke='%23556a7e' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E"); cursor:pointer; }
+    textarea { min-height:100px; padding:10px 12px; resize:vertical; }
+    #requestJson { min-height:160px; font-family:var(--mono); }
+    input::placeholder,textarea::placeholder { color:#8393a5; }
+    input:focus,select:focus,textarea:focus { border-color:var(--teal); box-shadow:0 0 0 3px #0b948412; }
+    input:disabled,select:disabled { background-color:#f3f6f9; color:#586b81; cursor:not-allowed; opacity:1; }
+    .hint,.mode-note,.validation-message,.result-note { color:var(--muted); margin-top:6px; line-height:1.55; font-size:12px; display:block; overflow-wrap:anywhere; }
+    .mode-note { margin:0; padding:10px 12px; border-radius:6px; background:#f0f5fb; color:#415b77; }
+    #modelCapabilities { color:#235e56; background:var(--accent-bg); }
+    #requestSummary { margin-top:10px; }
+    .invalid { border-color:#d45d68; }
+    .validation-message { color:var(--danger); }
+    .advanced { margin-top:18px; border-top:1px solid var(--line); padding-top:15px; }
+    .advanced summary,.checks summary { font-size:13px; font-weight:550; }
+    .advanced-body { margin-top:14px; }
+    .map { padding:13px 15px; background:#f7f9fc; border:1px solid #e2eaf2; border-radius:9px; }
+    .map-label { gap:12px; flex-wrap:wrap; justify-content:space-between; font-size:12px; font-weight:550; }
+    .device-legend { gap:14px; color:var(--muted); font-weight:400; flex-wrap:wrap; }
+    .device-legend span { display:flex; align-items:center; gap:5px; }
+    .device-legend i { width:8px; height:8px; border-radius:2px; background:#b9c8d6; }
+    .device-legend .ref i { background:var(--teal); }
+    .device-legend .quant i { background:#c2705c; }
+    .device-legend .all i { background:#576aac; }
+    .devices { display:grid; grid-template-columns:repeat(auto-fit,minmax(58px,1fr)); gap:6px; margin-top:10px; }
+    .device { font:11px/1.3 var(--mono); text-align:center; color:#576a81; border-radius:5px; padding:6px 2px; background:#e9eef4; }
+    .device b { font-size:12px; display:block; margin-bottom:2px; }
+    .device.ref { background:#d9f1ea; color:#06665a; }
+    .device.quant { background:#fae8e3; color:#924c39; }
+    .device.all { background:#e3e8fc; color:#304e9a; }
+    .recommendation { border-top:1px solid var(--line); padding-top:15px; display:flex; align-items:start; gap:12px; }
+    .recommendation p { color:var(--muted); line-height:1.6; font-size:12px; margin-top:3px; }
+    .recommendation strong { font-size:13px; font-weight:600; }
+    .apply-recommend { color:var(--teal); margin-left:auto; border-color:#a4cdc6; font-size:12px; padding:7px 10px; }
+    .command-wrap { overflow:hidden; background:#132239; color:#e1edf6; border:none; }
+    .command-head { padding:14px 18px; justify-content:space-between; gap:8px; background:#192b45; border-bottom:1px solid #ffffff13; }
+    .command-head h2 { font-size:15px; }
+    .head-actions,.result-label { gap:10px; }
+    .command-head .result-label svg { color:#89d8ca; }
+    .cmd-action { height:32px; padding:0 10px; gap:6px; border-radius:6px; color:#e2ebf6; font-size:12px; font-weight:550; }
+    .cmd-action svg { height:15px; width:15px; }
+    .cmd-action:hover { background:#ffffff15; }
+    .copy { color:#103d35; background:#72ddc7; padding:0 12px; }
+    .copy:not(:disabled):hover { background:#9aeadd; }
+    .copy:disabled { color:#c6d4e5; background:#334962; }
+    pre { max-height:clamp(230px,47vh,570px); padding:18px 20px; color:#e3edf6; overflow:auto; tab-size:2; white-space:pre-wrap; overflow-wrap:anywhere; font:12.5px/1.78 var(--mono); }
+    pre .flag { color:#8ccaff; }
+    pre .path { color:#8be3d1; }
+    pre .missing { color:#ffca8b; }
+    .command-meta { display:flex; justify-content:space-between; align-items:center; gap:10px; font:11px var(--mono); padding:12px 18px; color:#aec0d6; border-top:1px solid #ffffff13; }
+    .checks { padding:16px 20px; }
+    .checks summary { display:flex; align-items:center; gap:9px; list-style:none; }
+    .checks summary .chevron { margin-left:auto; height:15px; width:15px; }
+    .checks[open] .chevron { transform:rotate(180deg); }
+    .checks svg { width:17px; height:17px; }
+    .checks.ok .result-label,.checks.ok .preflight-summary { color:#067264; }
+    .checks.error .result-label,.checks.error .preflight-summary { color:var(--amber); }
+    .status-list { padding:12px 0 0; display:grid; gap:8px; font-size:12px; color:var(--muted); list-style:none; overflow-wrap:anywhere; max-height:180px; overflow:auto; }
+    .status-list li { display:flex; gap:9px; align-items:baseline; }
+    .status-list li::before { content:""; flex:none; width:6px; height:6px; border-radius:50%; background:#d8a35e; }
+    .status-list .ok::before { background:#4bad9c; }
+    .status-list .error { color:var(--amber); }
+    .status-list button { color:inherit; text-align:left; }
+    .status-list button:hover { text-decoration:underline; }
+    .result-note { padding:0 4px; margin:0; }
+    .result-note code { white-space:nowrap; }
+    .mobile-command { display:none; }
+    .content-section { margin-top:46px; }
+    .section-header { margin-bottom:18px; }
+    .section-header h2 { font-size:21px; }
+    .mode-grid,.boundary-grid { display:grid; gap:14px; grid-template-columns:repeat(4,minmax(0,1fr)); }
+    .boundary-grid { grid-template-columns:repeat(3,minmax(0,1fr)); }
+    .mode-card,.dark-card { padding:20px; }
+    .mode-card h3,.dark-card h3 { font-size:15px; margin-bottom:8px; }
+    .mode-card p,.dark-card p { color:var(--muted); font-size:13px; }
+    .tag { color:var(--teal); font:600 12px var(--mono); margin-bottom:9px; display:block; }
+    .params-toolbar { display:flex; align-items:center; gap:12px; padding:14px; background:#fff; border:1px solid var(--border); border-bottom:0; border-radius:12px 12px 0 0; }
+    .params-toolbar input { max-width:420px; }
+    #paramCount { color:var(--muted); font-size:12px; white-space:nowrap; }
+    .table-wrap { overflow:auto; background:white; border:1px solid var(--border); border-radius:0 0 12px 12px; }
+    table { width:100%; min-width:790px; border-collapse:collapse; font-size:13px; }
+    th,td { padding:12px 15px; text-align:left; vertical-align:top; border-bottom:1px solid var(--line); }
+    th { color:#415971; background:#f5f8fb; font-size:12px; }
+    tr:last-child td { border-bottom:0; }
+    tbody tr:hover { background:#f6fbf8; }
+    td:first-child { width:220px; }
+    td:nth-child(2) { width:145px; color:var(--muted); }
+    td code { white-space:nowrap; }
+    footer { padding:32px 20px; text-align:center; color:var(--muted); font-size:12px; }
+    dialog { width:min(920px,94vw); background:#132239; color:white; border:0; border-radius:14px; padding:0; overflow:hidden; }
+    dialog::backdrop { background:#091a30ad; }
+    dialog pre { max-height:73vh; }
+    @media(min-width:961px) and (max-height:820px) {
+      .result-pane { max-height:calc(100vh - 88px); overflow:auto; gap:12px; }
+      #commandOutput { max-height:40vh; }
+    }
+    @media(max-width:1120px) {
+      .container,main { width:calc(100% - 44px); }
+      .mode-choice { padding:14px 10px; }
+      .mode-choice .mode-label { font-size:14px; gap:5px; }
+      .mode-choice[aria-pressed=true] .selected { right:8px; }
+      .builder { gap:16px; }
+      .form-section { padding:18px; }
+      .grid-3 { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    }
+    @media(max-width:960px) {
+      .builder { grid-template-columns:minmax(0,1fr); }
+      .mode-native { position:static; height:auto; width:auto; clip-path:none; margin-bottom:16px; }
+      .modes { display:none; }
+      .mode-grid,.boundary-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+      .result-pane { position:relative; top:0; }
+      .mobile-command { display:flex; align-items:center; position:fixed; z-index:15; bottom:18px; right:20px; gap:8px; border-radius:9px; background:var(--teal); box-shadow:0 6px 18px #0618352e; color:white; padding:12px 16px; font-size:13px; font-weight:600; }
+      footer { padding-bottom:80px; }
+      .topbar .container { gap:28px; }
+    }
+    @media(max-width:670px) {
+      .container,main { width:calc(100% - 28px); }
+      .topbar .container { height:54px; gap:18px; }
+      .brand { font-size:15px; gap:6px; }
+      .brand svg { width:23px; }
+      .private,.topnav a:nth-child(2),.title-row p,.cmd-action span.expand-label { display:none; }
+      .topnav { gap:16px; margin-left:auto; }
+      .topnav a { font-size:12px; }
+      .title-row { margin:20px 0 14px; }
+      h1 { font-size:21px; }
+      .preset-row summary { padding:7px 10px; }
+      .grid-2,.grid-3,.mode-grid,.boundary-grid { grid-template-columns:minmax(0,1fr); }
+      .form-section { padding:16px; }
+      .section-title { margin-bottom:14px; padding-bottom:12px; }
+      .form-pane { gap:14px; }
+      .section-title h2 { font-size:16px; }
+      .context { font-size:11px; }
+      .recommendation { flex-wrap:wrap; }
+      .apply-recommend { margin-left:0; }
+      .params-toolbar { flex-wrap:wrap; }
+      .command-head { padding:12px; }
+      .cmd-action { padding:0 9px; }
+      .head-actions { gap:5px; }
+      pre { padding:14px; font-size:12px; }
+      .checks { padding:14px; }
+    }
+    @media(prefers-reduced-motion:reduce) { * { transition:none !important; } }
   </style>
 </head>
 <body>
+  <svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" width="0" height="0" style="position:absolute;width:0;height:0">
+    <symbol id="icon-stack" viewBox="0 0 24 24"><path d="M3 7 12 2l9 5-9 5zM3 12l9 5 9-5M3 17l9 5 9-5"/></symbol>
+    <symbol id="icon-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3m-4 5v2"/></symbol>
+    <symbol id="icon-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="icon-preset" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="M14 17.5h7m-3.5-3.5v7"/></symbol>
+    <symbol id="icon-l2" viewBox="0 0 24 24"><circle cx="6" cy="12" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="18" cy="18" r="3"/><path d="M9 12h3V6h3m-3 6v6h3"/></symbol>
+    <symbol id="icon-boundary" viewBox="0 0 24 24"><path d="M9 5H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h4m6-14h4a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-4M12 3v18"/></symbol>
+    <symbol id="icon-full" viewBox="0 0 24 24"><path d="M2 12h4l4-9 4 18 4-9h4"/></symbol>
+    <symbol id="icon-check" viewBox="0 0 24 24"><path d="m6.8 12.5 3.5 3.5 7.2-8"/></symbol>
+    <symbol id="icon-screening" viewBox="0 0 24 24"><path d="m12 2 8 3v6c0 5-3.8 8.3-8 11-4.2-2.7-8-6-8-11V5zM8.5 11.5l2.4 2.4 4.8-5"/></symbol>
+    <symbol id="icon-model" viewBox="0 0 24 24"><path d="M3 7 12 2l9 5v10l-9 5-9-5V7zm0 0 9 5 9-5m-9 5v10M7.5 4.5l9 5"/></symbol>
+    <symbol id="icon-device" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></symbol>
+    <symbol id="icon-settings" viewBox="0 0 24 24"><path d="M3 7h4m6 0h8M3 17h9m6 0h3"/><circle cx="10" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></symbol>
+    <symbol id="icon-input" viewBox="0 0 24 24"><path d="M21 4H3v14h5v4l5-4h8zM7 9h10M7 13h6"/></symbol>
+    <symbol id="icon-save" viewBox="0 0 24 24"><path d="M3 7V4h18v3zM5 7v13h14V7M10 12h4"/></symbol>
+    <symbol id="icon-cmd" viewBox="0 0 24 24"><path d="m4 6 6 6-6 6m9 0h7"/></symbol>
+    <symbol id="icon-expand" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-7 7M4 14v6h6m-6 0 7-7"/></symbol>
+    <symbol id="icon-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 5V3H3v13h2"/></symbol>
+    <symbol id="icon-close" viewBox="0 0 24 24"><path d="m6 6 12 12m0-12L6 18"/></symbol>
+  </svg>
   <header class="topbar">
-    <div class="brand"><span class="brand-mark">AB</span>acc_bench</div>
-    <nav class="topnav" aria-label="页面导航">
-      <a href="#builder">命令生成</a>
-      <a href="#modes">模式选择</a>
-      <a href="#boundaries">模型边界</a>
-      <a href="#parameters">参数表</a>
-    </nav>
-  </header>
-
-  <section class="hero">
-    <div class="hero-inner">
-      <p class="eyebrow">Ascend NPU · CLI Guide</p>
-      <h1>把模型路径，变成一条可运行的命令。</h1>
-      <p class="hero-copy">输入 ref 和 quant checkpoint，页面会识别模型族、推荐比较模式与设备布局，并自动避开 DSpark、Kimi K3 等特殊路径的无效参数。</p>
+    <div class="container">
+      <a href="#builder" class="brand"><svg aria-hidden="true"><use href="#icon-stack"/></svg>Accuracy Bench</a>
+      <nav class="topnav" aria-label="页面导航">
+        <a href="#builder" aria-current="location">命令生成</a>
+        <a href="#modes">运行指南</a>
+        <a href="#parameters">参数索引</a>
+      </nav>
+      <span class="private"><svg aria-hidden="true"><use href="#icon-lock"/></svg>仅在浏览器本地处理</span>
     </div>
-  </section>
-
+  </header>
   <main>
-    <section class="builder" id="builder" aria-labelledby="builderTitle">
-      <div class="form-pane">
-        <p class="section-kicker">Command Builder</p>
-        <h2 id="builderTitle">生成推荐命令</h2>
-        <p class="lede">默认面向 NPU 上的 L1 ref/quant 对齐。所有内容只在本页浏览器内处理，不会上传模型路径。</p>
-
-        <div class="preset-row" aria-label="快速场景">
-          <button class="preset" type="button" data-preset="qwen36">Qwen3.6 MoE · 4 卡</button>
-          <button class="preset" type="button" data-preset="l2">L2 cache 诊断 · 2 卡</button>
-          <button class="preset" type="button" data-preset="kimi">Kimi K3 · 8 卡</button>
-          <button class="preset" type="button" data-preset="dspark">DSpark · 2 卡</button>
-          <button class="preset" type="button" data-preset="boundary">部署定界</button>
+    <div id="builder" class="title-row">
+      <div>
+        <h1 id="builderTitle">新建诊断任务</h1>
+        <p>选择诊断模式，配置模型与输入，复制命令到运行环境执行。</p>
+      </div>
+      <details class="preset-row" id="templates">
+        <summary><svg aria-hidden="true"><use href="#icon-preset"/></svg>套用预设<svg aria-hidden="true"><use href="#icon-chevron"/></svg></summary>
+        <div class="preset-list">
+          <button class="preset" type="button" data-preset="iquest">IQuest-Q1<span>L1 · 8 卡</span></button>
+          <button class="preset" type="button" data-preset="deepseek_v41">DeepSeek-V4.1 Flash<span>L1 · 16 卡</span></button>
+          <button class="preset" type="button" data-preset="kimi_k31">Kimi-K3.1-Pro<span>L1 · 8 卡</span></button>
+          <button class="preset" type="button" data-preset="qwen36">Qwen3.6 MoE<span>L1 · 4 卡</span></button>
+          <button class="preset" type="button" data-preset="kimi">Kimi K3<span>L1 · 8 卡</span></button>
+          <button class="preset" type="button" data-preset="dspark">DSpark<span>L1 · 2 卡</span></button>
+          <button class="preset" type="button" data-preset="l2">缓存诊断<span>L2 · 2 卡</span></button>
+          <button class="preset" type="button" data-preset="boundary">部署定界<span>Boundary · 16 卡</span></button>
         </div>
-
-        <div class="form-section">
-          <h3><span class="step">1</span>模型与任务</h3>
+      </details>
+    </div>
+    <div class="modes" role="group" aria-label="运行模式">
+      <button type="button" class="mode-choice" data-mode="screening" aria-pressed="false">
+        <span class="mode-label"><svg aria-hidden="true"><use href="#icon-screening"/></svg>L0 完整性预检</span>
+        <span class="mode-description">检查配置与权重文件</span><svg class="selected" aria-hidden="true"><use href="#icon-check"/></svg>
+      </button>
+      <button type="button" class="mode-choice" data-mode="l1" aria-pressed="true">
+        <span class="mode-label"><svg aria-hidden="true"><use href="#icon-stack"/></svg>L1 逐层对齐</span>
+        <span class="mode-description">观察隐藏状态与输出偏差</span><svg class="selected" aria-hidden="true"><use href="#icon-check"/></svg>
+      </button>
+      <button type="button" class="mode-choice" data-mode="l2" aria-pressed="false">
+        <span class="mode-label"><svg aria-hidden="true"><use href="#icon-l2"/></svg>L2 子图诊断</span>
+        <span class="mode-description">替换子图，验证误差来源</span><svg class="selected" aria-hidden="true"><use href="#icon-check"/></svg>
+      </button>
+      <button type="button" class="mode-choice" data-mode="full" aria-pressed="false">
+        <span class="mode-label"><svg aria-hidden="true"><use href="#icon-full"/></svg>Full 联合诊断</span>
+        <span class="mode-description">从 L1 筛选目标层进入 L2</span><svg class="selected" aria-hidden="true"><use href="#icon-check"/></svg>
+      </button>
+      <button type="button" class="mode-choice" data-mode="boundary" aria-pressed="false">
+        <span class="mode-label"><svg aria-hidden="true"><use href="#icon-boundary"/></svg>Boundary 定界</span>
+        <span class="mode-description">对照部署结果与框架外回放</span><svg class="selected" aria-hidden="true"><use href="#icon-check"/></svg>
+      </button>
+    </div>
+    <div class="mode-native">
+      <label for="mode">运行模式</label>
+      <select id="mode">
+        <option value="screening">L0 · 完整性预检</option>
+        <option value="l1" selected>L1 · 逐层对齐</option>
+        <option value="l2">L2 · 子图诊断</option>
+        <option value="full">Full · 联合诊断</option>
+        <option value="boundary">Boundary · 框架与权重定界</option>
+      </select>
+    </div>
+    <section class="builder" aria-labelledby="builderTitle">
+      <div class="form-pane">
+        <section class="form-section">
+          <div class="section-title">
+            <svg aria-hidden="true"><use href="#icon-model"/></svg><h2>模型检查点</h2><span class="context" id="modelHint"></span>
+          </div>
           <div class="grid-2">
-            <div class="wide">
-              <label for="refModel">Ref 模型路径 <span class="optional">boundary Quant-only 可留空</span></label>
-              <input id="refModel" type="text" autocomplete="off" placeholder="/path/to/BF16-or-FP16-model">
+            <div id="issueField">
+              <label for="boundaryIssueMode">问题类型</label>
+              <select id="boundaryIssueMode">
+                <option value="reproducible" selected>必现问题</option>
+                <option value="intermittent">偶现问题 · captured logits</option>
+              </select>
+              <span class="hint">必现按原流程生成；偶现导入一次 vLLM logits JSON，Transformers 直接复用其中的 input_ids/positions，不重新 tokenize。</span>
             </div>
-            <div class="wide">
-              <label for="quantModel">Quant 模型路径</label>
-              <input id="quantModel" type="text" autocomplete="off" placeholder="/path/to/quantized-model">
-            </div>
-            <div>
-              <label for="mode">运行模式</label>
-              <select id="mode">
-                <option value="l1">l1 · 逐 Block 对齐</option>
-                <option value="full">full · L1 → Top-K → L2</option>
-                <option value="boundary">boundary · 框架/权重定界</option>
-                <option value="screening">screening · 完整性预检</option>
-                <option value="l2">l2 · 子图诊断</option>
+            <div id="noRefField">
+              <label for="noRef">参考模型</label>
+              <select id="noRef">
+                <option value="true">不运行 · Quant-only</option>
+                <option value="false">运行 · 需填写 Ref 路径</option>
               </select>
             </div>
-            <div>
+            <div id="refModelField" class="wide">
+              <label class="required" for="refModel">参考模型 Ref</label>
+              <input id="refModel" type="text" autocomplete="off" placeholder="/path/to/reference-model">
+            </div>
+            <div class="wide">
+              <label class="required" for="quantModel">量化模型 Quant</label>
+              <input id="quantModel" type="text" autocomplete="off" placeholder="/path/to/quantized-model">
+            </div>
+            <div id="modelTypeField">
               <label for="modelType">模型类型</label>
               <select id="modelType">
                 <option value="auto">auto · 从路径/配置自动识别</option>
@@ -680,42 +352,51 @@
                 <option value="qwen3">qwen3</option>
                 <option value="qwen3_vl">qwen3_vl</option>
                 <option value="kimi_k3">kimi_k3</option>
+                <option value="kimi_k31">kimi_k31 (Kimi-K3.1-Pro · text)</option>
+                <option value="iquest_q1">iquest_q1 (IQuest-Q1 · 320B MoE)</option>
                 <option value="glm_moe_dsa">glm_moe_dsa</option>
                 <option value="deepseek_v4">deepseek_v4</option>
+                <option value="deepseek_v41">deepseek_v41 (DeepSeek-V4.1 Flash / 1214 · text)</option>
                 <option value="glm_mla">glm_mla</option>
                 <option value="moe">moe</option>
                 <option value="dense">dense</option>
                 <option value="dspark">dspark</option>
               </select>
-              <span class="hint">auto 时，页面仍会在命令中写入识别到的具体类型。</span>
+              <span class="hint">自动模式按路径推断，无法识别时交给工具读取模型配置。</span>
             </div>
+            <div id="modelSizeField">
+              <label for="modelSizeB">模型总规模（B） <span class="optional">可选</span></label>
+              <input id="modelSizeB" type="number" min="0.1" step="0.1" autocomplete="off" placeholder="例如 35">
+              <span class="hint">用于估算卡数，MoE 填总参数量。</span>
+            </div>
+            <p class="wide mode-note" id="modelCapabilities" aria-live="polite"></p>
           </div>
-        </div>
-
-        <div class="form-section">
-          <h3><span class="step">2</span>设备与比较策略</h3>
+        </section>
+        <section class="form-section" id="deviceSection">
+          <div class="section-title">
+            <svg aria-hidden="true"><use href="#icon-device"/></svg><h2>设备与执行</h2><span class="context" id="deviceCount"></span>
+          </div>
           <div class="grid-2">
-            <div class="wide">
+            <div id="physicalField">
               <label for="visibleDevices">可见物理 NPU</label>
               <input id="visibleDevices" type="text" value="0,1,2,3" autocomplete="off">
-              <span class="hint">例如物理卡 8–11 填 <code>8,9,10,11</code>；进程内会映射为 npu:0–3。</span>
-            </div>
-            <div>
-              <label for="modelSizeB">模型总规模（B） <span class="optional">可选，路径可自动识别</span></label>
-              <input id="modelSizeB" type="number" min="0.1" step="0.1" autocomplete="off" placeholder="例如 35">
-              <span class="hint">MoE 填总参数量，不填时从 35B-A3B 等路径名称推断。</span>
+              <span class="hint">按物理卡编号填写，用英文逗号分隔。</span>
             </div>
             <div id="perDeviceMemoryField">
               <label for="perDeviceMemory">每卡可用显存（GB）</label>
               <input id="perDeviceMemory" type="number" min="8" max="256" step="1" value="64">
-              <span class="hint">按约 80% 安全水位估算 ref/quant 两侧起步卡数。</span>
+              <span class="hint">按单卡可用容量估算起步卡数。</span>
             </div>
-            <div>
+            <div id="deviceMap" class="map wide">
+              <div class="map-label">物理卡 → 逻辑设备<div class="device-legend" id="deviceLegend"></div></div>
+              <div class="devices" id="deviceChips"></div>
+            </div>
+            <div id="refDeviceField">
               <label for="refDevices" id="refDevicesLabel">Ref 逻辑设备</label>
               <input id="refDevices" type="text" value="npu:0,1" autocomplete="off">
               <span class="hint" id="refDevicesHint">L1 grouped_dual 可填写多张逻辑卡。</span>
             </div>
-            <div>
+            <div id="quantDeviceField">
               <label for="quantDevices" id="quantDevicesLabel">Quant 逻辑设备</label>
               <input id="quantDevices" type="text" value="npu:2,3" autocomplete="off">
               <span class="hint" id="quantDevicesHint">L1 grouped_dual 可填写多张逻辑卡。</span>
@@ -733,7 +414,7 @@
                 <option value="pp">pp · 按层分片（默认）</option>
                 <option value="tp">tp · Query block 跨卡并行</option>
               </select>
-              <span class="hint">GLM/DeepSeek-V4 按 query block 跨卡计算。Qwen3.8 仅并行 QSA indexer，复用压缩 K；主 attention、GatedDeltaNet、decode 不变，不是整模 TP。模型层仍按 PP 放置；Boundary Quant-only 使用全部 <code>--devices</code>。</span>
+              <span class="hint">TP 仅并行支持的长输入计算，层仍按 PP 放置。Qwen3.8 仅并行 QSA indexer。</span>
             </div>
             <div id="qwen4QueryBlockField" class="hidden" aria-hidden="true">
               <label for="qwen4QueryBlock">Qwen3.8 QSA query block</label>
@@ -779,11 +460,19 @@
               <label for="layersPerShard">每个 shard 层数</label>
               <input id="layersPerShard" type="number" min="1" value="2">
             </div>
+            <div class="recommendation wide">
+              <div>
+                <strong id="recommendTitle"></strong>
+                <p id="recommendReason"></p>
+              </div>
+              <button class="compact-btn apply-recommend" id="applyRecommendation" type="button">应用推荐卡数</button>
+            </div>
           </div>
-        </div>
-
-        <div class="form-section">
-          <h3><span class="step">3</span>对齐输入</h3>
+        </section>
+        <section class="form-section">
+          <div class="section-title">
+            <svg aria-hidden="true"><use href="#icon-settings"/></svg><h2>精度策略</h2><span class="context" id="scopeLabel"></span>
+          </div>
           <div class="grid-2">
             <div class="wide mode-note hidden" id="l2WorkflowNote" aria-hidden="true">
               <strong>L2 使用 L1 缓存做目标层反事实诊断。</strong>
@@ -803,8 +492,25 @@
                 <option value="float16">float16</option>
               </select>
             </div>
+            <div id="l2ActivationQuantField" class="hidden" aria-hidden="true">
+              <label for="l2ActivationQuant">L2 激活伪量化</label>
+              <select id="l2ActivationQuant">
+                <option value="auto">自动 · 读取新 L1 缓存记录</option>
+                <option value="on">开启 · 对应 L1 开启激活伪量化</option>
+                <option value="off">关闭 · 对应 L1 未开启</option>
+              </select>
+              <span class="hint">旧 L1 缓存未记录此设置，需按原运行参数明确选择开启或关闭，原设置无法自动核验。开启时请选择与 L1 相同的类型和后端。</span>
+            </div>
+            <div id="activationProfileField">
+              <label for="activationProfile">逐层激活诊断</label>
+              <select id="activationProfile">
+                <option value="off" selected>关闭</option>
+                <option value="on">开启 · 离群通道与热力图</option>
+              </select>
+              <span class="hint">在同一次前向中观察层输出和可捕获的注意力投影输入。仅统计，不改变激活量化设置。</span>
+            </div>
             <div id="activationQuantField">
-              <label for="activationQuantType">激活伪量化类型 <span class="optional">L1 / full</span></label>
+              <label for="activationQuantType">激活伪量化类型</label>
               <select id="activationQuantType">
                 <option value="">关闭 · 不做激活伪量化</option>
                 <option value="AUTO">AUTO · 按 checkpoint descriptor 逐算子选择（推荐）</option>
@@ -814,16 +520,16 @@
                 <option value="W4A4_DYNAMIC">W4A4_DYNAMIC · INT4 per-token</option>
                 <option value="W4A4_INT4_PER_GROUP">W4A4_INT4_PER_GROUP · INT4 hidden-axis per-group</option>
               </select>
-              <span class="hint">推荐 AUTO：只量化 descriptor 明确声明了 activation quant 的 quant 侧算子；FLOAT、回退层和不匹配的量化类型不会被全局误量化。INT4 per-group 是显式诊断扩展，不会把“per-group 权重”自动误判为“per-group 激活”。</span>
+              <span class="hint">推荐 AUTO，按量化描述逐算子选择。FLOAT 和回退层保持原精度。INT4 逐组激活需显式指定。</span>
             </div>
             <div id="activationQuantBackendField">
-              <label for="activationQuantBackend">INT4 激活后端 <span class="optional">L1 / full</span></label>
+              <label for="activationQuantBackend">激活后端</label>
               <select id="activationQuantBackend">
                 <option value="auto">auto · NPU 原生算子（推荐）</option>
                 <option value="npu">npu · 强制 npu_dynamic_quant</option>
                 <option value="torch">torch · 公式模拟，仅诊断</option>
               </select>
-              <span class="hint">auto 在 NPU 上直接调用 <code>npu_dynamic_quant(..., quint4x2)</code>，复现部署侧 INT4 舍入与打包；CPU 自检才使用 Torch reference。</span>
+              <span class="hint">auto 按设备和量化类型选择后端。验证 NPU 舍入差异时，可与 torch 模拟对照。</span>
             </div>
             <div id="activationQuantGroupSizeField" class="hidden" aria-hidden="true">
               <label for="activationQuantGroupSize">INT4 激活 group size <span class="optional">hidden 维</span></label>
@@ -842,54 +548,39 @@
                 <option value="coarse">粗粒度 · 仅 self_attn</option>
               </select>
             </div>
-            <div id="cacheDirField">
-              <label for="cacheDir">L1 / L2 cache 目录 <span class="optional">留空使用 ./.acc_cache</span></label>
-              <input id="cacheDir" type="text" autocomplete="off" placeholder="例如 /path/to/.acc_cache">
-              <span class="hint">L1 写入、L2 读取必须指向同一目录。</span>
-            </div>
             <div class="wide" id="rotationMatrixField">
-              <label for="rotationMatrix">旋转矩阵 <span class="optional">常用参数；仅 QuaRot 等旋转量化且 R 未融合时填写</span></label>
+              <label for="rotationMatrix">旋转矩阵 <span class="optional">仅在旋转未融合时填写</span></label>
               <input id="rotationMatrix" type="text" autocomplete="off" placeholder="/path/to/rotation.safetensors">
               <span class="hint">普通非旋转 W8A8 留空。若提供，ref 与 quant 必须使用同一旋转契约。</span>
             </div>
-            <div id="cacheTopKField">
-              <label for="cacheTopK">L2 缓存 Top-K</label>
-              <input id="cacheTopK" type="number" min="0" value="5">
-            </div>
-            <div>
-              <label for="outputDir">输出目录 <span class="optional">可选；自动保留历史</span></label>
-              <input id="outputDir" type="text" autocomplete="off" placeholder="reports/qwen36_l1">
-            </div>
+          </div>
+        </section>
+        <section class="form-section" id="inputSection">
+          <div class="section-title">
+            <svg aria-hidden="true"><use href="#icon-input"/></svg><h2>诊断输入</h2><span class="context" id="inputHint"></span>
+          </div>
+          <div class="grid-2" id="plainInput">
             <div class="wide" id="promptField">
               <label for="prompt">Prompt</label>
               <textarea id="prompt">Write a poem in the style of a limerick about a programmer debugging at 3 AM.</textarea>
-              <span class="hint">L1/L2/full 普通模式填写部署时真实收到的输入；L2 必须与生成 L1 cache 时的输入一致。长文本可改用下方 Prompt 文件。</span>
+              <span class="hint">使用真实输入。L2 请保持与 L1 缓存完全相同的文本和模板设置。</span>
             </div>
-            <div id="chatTemplateModeField">
+            <div class="wide hidden" id="rawPromptFileField">
+              <label for="rawPromptFile">原始 Prompt 文件 <span class="optional">可选，优先于上方文本</span></label>
+              <input id="rawPromptFile" type="text" autocomplete="off" placeholder="/path/to/prompt.txt">
+              <span class="hint">填写模型所在机器的绝对路径。已渲染的 TXT / Jinja 建议选原样输入。</span>
+            </div>
+            <div class="wide" id="chatTemplateModeField">
               <label for="chatTemplateMode">Chat Template</label>
               <select id="chatTemplateMode">
                 <option value="auto" selected>自动（推荐）</option>
                 <option value="always">强制套用模型 ChatTemplate</option>
                 <option value="never">原样输入，不套模板</option>
               </select>
-              <span class="hint">自动：Messages / Request JSON 使用模型模板，普通 Prompt 和已渲染文本保持原样；强制套用会把普通文本包装为 user message；原样适合包含 <code>[gMASK]</code>、<code>&lt;|user|&gt;</code> 等特殊标记的完整输入。L2 请选择与生成 L1 cache 时相同的模式。</span>
-            </div>
-            <div class="wide hidden" id="rawPromptFileField">
-              <label for="rawPromptFile">原始 Prompt 文件 <span class="optional">L1 / L2 / full · TXT/Jinja</span></label>
-              <input id="rawPromptFile" type="text" autocomplete="off" placeholder="/path/to/prompt.txt">
-              <span class="hint">填写后会生成 <code>--prompt_file</code>；文件内容原样作为 tokenizer 输入，适合很长的已渲染 prompt。</span>
+              <span class="hint">自动模式仅对结构化消息套用模型模板。强制套用将普通文本作为一条 user 消息。原样输入适合含 <code>[gMASK]</code> 或 <code>&lt;|user|&gt;</code> 的完整文本。</span>
             </div>
           </div>
-
-          <div id="boundaryFields" class="grid-3 hidden" aria-hidden="true">
-            <div>
-              <label for="boundaryIssueMode">问题类型</label>
-              <select id="boundaryIssueMode">
-                <option value="reproducible" selected>必现问题</option>
-                <option value="intermittent">偶现问题 · captured logits</option>
-              </select>
-              <span class="hint">必现按原流程生成；偶现导入一次 vLLM logits JSON，Transformers 直接复用其中的 input_ids/positions，不重新 tokenize。</span>
-            </div>
+          <div id="boundaryFields" class="grid-2 hidden" aria-hidden="true">
             <div class="wide hidden" id="capturedLogitsField">
               <label for="capturedLogitsJson">vLLM captured logits JSON <span class="optional">偶现模式必填</span></label>
               <input id="capturedLogitsJson" type="text" autocomplete="off" placeholder="/path/to/vllm_logits.json">
@@ -908,16 +599,40 @@
             <div class="wide" id="boundaryRequestField">
               <label for="requestJson">Boundary 完整请求 JSON <span class="optional">必填</span></label>
               <textarea id="requestJson" placeholder='{"model":"glm-52","max_tokens":102400,"messages":[{"role":"user","content":"..."}]}'></textarea>
-              <span class="hint">Boundary 只接受结构化请求：填写 <code>model</code>（模型标识）和非空 <code>messages</code>；tokenizer 会按模型自带 ChatTemplate 渲染一次。长 JSON 会通过 heredoc 送入 stdin，不会触发 Argument list too long。</span>
+              <span class="hint">请填写 <code>model</code> 和非空 <code>messages</code>。模型模板只渲染一次，完整 JSON 通过标准输入传递。</span>
+              <p id="requestSummary" class="mode-note hidden" aria-hidden="true"></p>
             </div>
-            <div><label for="numRuns">总运行次数</label><input id="numRuns" type="number" min="1" value="1"></div>
-            <div><label for="concurrency">每批并发数</label><input id="concurrency" type="number" min="1" value="1"><span class="hint">默认先单次跑通；排查偶现问题时再调大。总结果仍为运行次数。</span></div>
-            <div><label for="maxNewTokens">最大生成 token <span class="optional">留空读 JSON</span></label><input id="maxNewTokens" type="number" min="1" placeholder="读取 max_tokens；否则 1024"></div>
-            <div><label for="noRef">运行 Ref</label><select id="noRef"><option value="true">不运行 · Quant-only</option><option value="false">运行 · 需填写 Ref 路径</option></select></div>
-            <div><label for="frameworkReproduced">部署框架已复现</label><select id="frameworkReproduced"><option value="true">是 · 外部已确认</option><option value="">未知</option><option value="false">否</option></select></div>
-            <div><label for="stopOnFirstBadcase">命中后停止</label><select id="stopOnFirstBadcase"><option value="false">否 · 跑满并统计</option><option value="true">是 · 首批命中后停止</option></select></div>
-            <div><label for="repeat4gramMax">4-gram 重复阈值 <span class="optional">留空 0.5</span></label><input id="repeat4gramMax" type="number" min="0" max="1" step="0.01" placeholder="0.5"></div>
-            <div><label for="nonprintableMax">乱码阈值 <span class="optional">留空 0.3</span></label><input id="nonprintableMax" type="number" min="0" max="1" step="0.01" placeholder="0.3"></div>
+            <div id="samplingTraceField">
+              <label for="samplingTraceSteps">采样链路 <span class="optional">每次生成</span></label>
+              <select id="samplingTraceSteps">
+                <option value="0" selected>关闭</option>
+                <option value="1">仅首个 token</option>
+                <option value="16">前 16 步</option>
+                <option value="32">前 32 步</option>
+                <option value="64">前 64 步</option>
+                <option value="128">前 128 步</option>
+                <option value="256">前 256 步</option>
+              </select>
+              <span class="hint">在 Transformers 生成中比较 LM Head、温度缩放前后和最终选词。采集有额外耗时，生成上限保持不变。</span>
+            </div>
+
+            <div><label for="frameworkReproduced">部署框架已复现</label><select id="frameworkReproduced"><option value="true">是 · 外部已确认</option><option value="">未知</option><option value="false">否</option></select><span class="hint">记录部署侧的实际观察。尚未验证请选择未知，工具不会启动 vLLM。</span></div>
+            <div id="generationFields" class="wide grid-2">
+              <div><label for="numRuns">总运行次数</label><input id="numRuns" type="number" min="1" value="1"></div>
+              <div><label for="concurrency">每批并发数</label><input id="concurrency" type="number" min="1" value="1"><span class="hint">默认先单次跑通；排查偶现问题时再调大。总结果仍为运行次数。</span></div>
+              <div><label for="maxNewTokens">最大生成 token <span class="optional">覆盖 JSON</span></label><input id="maxNewTokens" type="number" min="1" placeholder="留空读取请求，默认 1024"></div>
+              <div><label for="stopOnFirstBadcase">命中后停止</label><select id="stopOnFirstBadcase"><option value="false">否 · 跑满并统计</option><option value="true">是 · 首批命中后停止</option></select></div>
+              <div>
+                <label for="repeat4gramMax">4-gram 重复阈值 <span class="optional">留空 0.5</span></label>
+                <input id="repeat4gramMax" type="number" min="0" max="1" step="0.01" placeholder="0.5">
+                <span class="hint">连续四字符片段的重复比例超过该值时，标记为疑似复读。</span>
+              </div>
+              <div>
+                <label for="nonprintableMax">乱码阈值 <span class="optional">留空 0.3</span></label>
+                <input id="nonprintableMax" type="number" min="0" max="1" step="0.01" placeholder="0.3">
+                <span class="hint">不可打印字符占比超过该值时，标记为疑似乱码。</span>
+              </div>
+            </div>
           </div>
 
           <div id="dsparkFields" class="grid-3 hidden" aria-hidden="true">
@@ -949,54 +664,94 @@
               </div>
             </div>
           </details>
-        </div>
+        </section>
+        <section class="form-section">
+          <div class="section-title">
+            <svg aria-hidden="true"><use href="#icon-save"/></svg><h2>报告与缓存</h2>
+          </div>
+          <div class="grid-2">
+            <div id="cacheDirField">
+              <label for="cacheDir">L1 / L2 cache 目录 <span class="optional">留空使用 ./.acc_cache</span></label>
+              <input id="cacheDir" type="text" autocomplete="off" placeholder="例如 /path/to/.acc_cache">
+              <span class="hint">L1 写入、L2 读取必须指向同一目录。</span>
+            </div>
+            <div id="cacheTopKField">
+              <label for="cacheTopK">为 L2 缓存的层数</label>
+              <input id="cacheTopK" type="number" min="0" value="5">
+            </div>
+            <div id="logitsFields" class="wide grid-2">
+              <div>
+                <label for="logitsTopK">Logits 候选 Top-K</label>
+                <input id="logitsTopK" type="number" min="1" placeholder="读输入配置，否则 10">
+                <span class="hint">比较每个位置的候选 token，不影响采样。</span>
+              </div>
+              <div>
+                <label for="logitsMaxPositions">Logits 采集位置上限</label>
+                <input id="logitsMaxPositions" type="number" min="0" placeholder="自动">
+                <span class="hint">0 保留全部位置。长输入开启前请确认主机内存余量。</span>
+              </div>
+            </div>
+            <div class="wide">
+              <label for="outputDir">输出目录 <span class="optional">可选</span></label>
+              <input id="outputDir" type="text" autocomplete="off" placeholder="reports/my_experiment">
+            </div>
+          </div>
+        </section>
       </div>
 
-      <aside class="result-pane" aria-live="polite">
-        <p class="section-kicker">Recommended</p>
-        <h2>建议配置</h2>
-        <div class="recommendation">
-          <strong id="recommendTitle">Qwen3.6 MoE · grouped_dual</strong>
-          <p id="recommendReason">MoE expert 使用流式分发；4 卡按 ref 2 卡 / quant 2 卡拆分。</p>
-          <div class="recommend-actions">
-            <button class="apply-recommend" id="applyRecommendation" type="button">应用推荐卡数</button>
-          </div>
-        </div>
-        <div class="preflight-summary" id="preflightSummary">正在检查参数…</div>
-        <ul class="status-list" id="statusList"></ul>
+      <aside class="result-pane" id="commandPanel">
         <div class="command-wrap">
           <div class="command-head">
-            <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
-            <span>bash</span>
-            <button class="copy" id="copyCommand" type="button">复制命令</button>
+            <div class="result-label"><svg aria-hidden="true"><use href="#icon-cmd"/></svg><h2>命令预览</h2></div>
+            <div class="head-actions">
+              <button class="cmd-action" id="expandCommand" type="button" aria-label="展开命令"><svg aria-hidden="true"><use href="#icon-expand"/></svg><span class="expand-label">展开</span></button>
+              <button class="cmd-action copy" id="copyCommand" type="button" disabled><svg aria-hidden="true"><use href="#icon-copy"/></svg><span>复制命令</span></button>
+            </div>
           </div>
-          <pre id="commandOutput"></pre>
+          <pre id="commandOutput" aria-label="生成的 Bash 命令" tabindex="0"></pre>
+          <div class="command-meta"><span id="commandMeta">Bash</span><span id="commandMode"></span></div>
         </div>
-        <p class="result-note">默认日志只保留运行进度和对齐结果；要查看 hidden norm、MoE L3 expert 统计等开发诊断，再追加 <code>--debug</code>。</p>
+        <details class="checks" id="checks">
+          <summary>
+            <span class="result-label"><svg aria-hidden="true"><use href="#icon-screening"/></svg><span id="preflightSummary" role="status">正在检查参数…</span></span>
+            <svg class="chevron" aria-hidden="true"><use href="#icon-chevron"/></svg>
+          </summary>
+          <ul class="status-list" id="statusList"></ul>
+        </details>
+        <p class="result-note">预检只校验参数格式与设备映射，实际文件和设备可用性由运行环境确认。需要详细日志时可追加 <code>--debug</code>。</p>
       </aside>
     </section>
+    <a class="mobile-command" href="#commandPanel"><svg aria-hidden="true"><use href="#icon-cmd"/></svg>查看命令</a>
+    <dialog aria-labelledby="dialogTitle" id="commandDialog">
+      <div class="command-head">
+        <div class="result-label"><svg aria-hidden="true"><use href="#icon-cmd"/></svg><h2 id="dialogTitle">命令预览</h2></div>
+        <div class="head-actions">
+          <button type="button" class="cmd-action copy" id="dialogCopy"><svg aria-hidden="true"><use href="#icon-copy"/></svg><span>复制命令</span></button>
+          <button type="button" class="cmd-action" id="dialogClose" aria-label="关闭预览"><svg aria-hidden="true"><use href="#icon-close"/></svg></button>
+        </div>
+      </div>
+      <pre id="dialogOutput" tabindex="0"></pre>
+    </dialog>
 
     <section class="content-section" id="modes">
       <div class="section-header">
         <div>
-          <p class="section-kicker">Choose a Mode</p>
-          <h2>先回答你要定位哪一层问题</h2>
+          <h2>运行指南</h2>
         </div>
-        <p>大多数 ref/quant 数值排查从 L1 开始；只有已拿到部署坏输出时才先做 boundary。</p>
+        <p>逐层误差排查从 L1 开始。Full 会在 L1 后自动筛选目标层进入 L2。已有部署异常样例时，可直接使用 Boundary。</p>
       </div>
       <div class="mode-grid">
         <article class="mode-card"><span class="tag">L0 · SCREENING</span><h3>文件先验检查</h3><p>不依赖 NPU，检查 config、权重索引、量化描述和文件完整性。</p></article>
         <article class="mode-card"><span class="tag">L1 · DEFAULT</span><h3>找到误差突降层</h3><p>逐 decoder block 比较 hidden states，并缓存 Top-K 候选供 L2 使用。</p></article>
-        <article class="mode-card"><span class="tag">L2 · ROOT CAUSE</span><h3>验证根因子图</h3><p>复用 L1 cache，做反事实替换并输出 Recovery Ratio 与 RootSuspect。</p></article>
-        <article class="mode-card"><span class="tag">BOUNDARY</span><h3>区分框架与权重</h3><p>对照 Transformers 反量化基线和部署输出，判断坏输出来源。</p></article>
+        <article class="mode-card"><span class="tag">L2 · INTERVENTION</span><h3>评估子图影响</h3><p>复用 L1 cache，做反事实替换并输出 Recovery Ratio 与 RootSuspect。</p></article>
+        <article class="mode-card"><span class="tag">BOUNDARY</span><h3>区分框架与权重</h3><p>对照 Transformers 反量化基线和部署输出，缩小异常范围。</p></article>
       </div>
     </section>
 
     <section class="content-section" id="boundaries">
       <div class="section-header">
         <div>
-          <p class="section-kicker">Runtime Boundaries</p>
-          <h2>三个不能混用的运行契约</h2>
+          <h2>模型与执行策略</h2>
         </div>
         <p>生成器会自动套用这些约束；手写命令时也应保持一致。</p>
       </div>
@@ -1010,7 +765,6 @@
     <section class="content-section" id="parameters">
       <div class="section-header">
         <div>
-          <p class="section-kicker">CLI Reference</p>
           <h2>完整参数表</h2>
         </div>
         <p>参数名以 <code>run_accuracy_check.py</code> 为准。下表覆盖当前入口及历史兼容 alias。</p>
@@ -1025,7 +779,7 @@
           <tbody id="paramRows">
             <tr><td><code>--mode</code></td><td>l1（未传时）</td><td>screening / boundary / l1 / l2 / full / report / inference。</td></tr>
             <tr><td><code>--result_json</code></td><td>空</td><td>report 从 ReportData JSON 重建 HTML；inference 也可读取推理结果 JSON。</td></tr>
-            <tr><td><code>--ref_model</code></td><td>空</td><td>BF16/FP16 参考模型路径。L1 必需；boundary 中建议提供。</td></tr>
+            <tr><td><code>--ref_model</code></td><td>空</td><td>参考模型路径。L1 必需；boundary 中建议提供。</td></tr>
             <tr><td><code>--quant_model</code></td><td>空</td><td>量化模型路径。除 report / inference 特殊输入外通常必需。</td></tr>
             <tr><td><code>--l1</code> / <code>--l2</code> / <code>--all</code> / <code>--boundary</code></td><td>false</td><td>历史兼容开关；新命令优先使用 <code>--mode</code>。</td></tr>
             <tr><td><code>--prompt</code></td><td>内置中文短句</td><td>对齐或生成输入。L1/L2/full 应使用真实 bad case 的原始输入；L2 必须与生成 L1 cache 时一致。</td></tr>
@@ -1033,6 +787,7 @@
             <tr><td><code>--chat_template_mode</code></td><td>auto</td><td>L1/L2/full/inference 的输入控制：auto 为 messages 套模板、普通/原始文本不套；always 将文本包装为 user 后套模板；never 原样 tokenize 且禁止 structured messages。L2 应选择与生成 L1 cache 时相同的模式。</td></tr>
             <tr><td><code>--prompt_file</code></td><td>空</td><td>L1/L2/full 支持完整请求 JSON、对话列表和 .txt/.prompt 原始 Jinja/ChatML prompt；Boundary CLI/API 仍兼容请求文件，参数页面统一使用结构化请求 JSON。</td></tr>
             <tr><td><code>--request_json</code></td><td>空</td><td>直接粘贴完整请求 JSON；短请求适用，内容格式与 prompt_file 相同。</td></tr>
+            <tr><td><code>--messages_stdin</code></td><td>false</td><td>L1 / L2 / full 从标准输入读取 messages 数组，Agent 可直接传入长对话。Boundary 使用 --request_json_stdin。</td></tr>
             <tr><td><code>--request_json_stdin</code></td><td>false</td><td>从 stdin 读取完整请求 JSON；适合超长 prompt，避免 shell 的 Argument list too long。</td></tr>
             <tr><td><code>--prompt_stdin</code></td><td>false</td><td>从 stdin 读取 Boundary/L1/L2/full 原始文本/Jinja prompt；页面检测到直接粘贴内容时自动生成，避免 shell 的 Argument list too long。</td></tr>
             <tr><td><code>--target_layers</code> / <code>--target-layers</code></td><td>空</td><td>L2 目标层，支持逗号或空格分隔。</td></tr>
@@ -1050,7 +805,9 @@
             <tr><td><code>--l1_target_layers</code></td><td>空</td><td>L1 只报告指定层，但仍从第 0 层 forward 以保持真实上下文。</td></tr>
             <tr><td><code>--rotation_matrix</code></td><td>空</td><td>QuaRot 等旋转量化且 R 未融合时提供；普通非旋转 W8A8 不需要。</td></tr>
             <tr><td><code>--mla_fine</code> / <code>--no_mla_fine</code></td><td>开启</td><td>控制 L2 MLA attention 的细粒度拆分。</td></tr>
-            <tr><td><code>--activation_quant</code></td><td>false</td><td>仅在 L1 quant 侧启用 descriptor 驱动的激活伪量化；ref 始终保持原始精度。</td></tr>
+            <tr><td><code>--activation_profile</code></td><td>false</td><td>L1 / full 按层记录原生激活的峰值、位置、离群通道命中率和分块热力图。独立于激活伪量化。</td></tr>
+            <tr><td><code>--activation_quant</code></td><td>false</td><td>在 L1 quant 侧启用 descriptor 驱动的激活伪量化，L2 也可用来指定开启；ref 始终保持原始精度。</td></tr>
+            <tr><td><code>--l2_activation_quant</code></td><td>auto</td><td>L2 继承新缓存设置；旧缓存需按 L1 原设置明确选择 on 或 off。</td></tr>
             <tr><td><code>--activation_quant_type</code></td><td>AUTO</td><td>AUTO 按每个权重的 descriptor 自动选择；也可显式指定 W8A8_MXFP8 / W4A8_MXFP / W4A4_MXFP4 / W4A4_DYNAMIC / W4A4_INT4_PER_GROUP。</td></tr>
             <tr><td><code>--activation_quant_backend</code></td><td>auto</td><td>W4A4_DYNAMIC 在 NPU 上默认使用原生 npu_dynamic_quant；torch 仅用于无 NPU 自检或算子差异诊断。</td></tr>
             <tr><td><code>--activation_quant_group_size</code></td><td>128</td><td>W4A4_INT4_PER_GROUP 的 hidden-axis 分组大小；其他激活类型忽略。</td></tr>
@@ -1067,7 +824,7 @@
             <tr><td><code>--expert_chunk_size</code></td><td>L1 自动；boundary 8</td><td>L1 grouped_dual 或 boundary resident expert 的临时反量化分块；越小越省峰值显存。</td></tr>
             <tr><td><code>--kimi_kda_backend</code></td><td>auto</td><td>auto / torch / chunk / fused_recurrent；auto 在 Ascend 上预装纯 torch import shim，无需 fla-core，并使用等价的 torch KDA recurrence。</td></tr>
             <tr><td><code>--output_dir</code></td><td>自动</td><td>单次报告目录；留空或填写 reports 时自动创建带时间戳目录。重复使用已有非空目录时自动创建同级归档，避免覆盖历史。</td></tr>
-            <tr><td><code>--model_type</code></td><td>auto</td><td>支持 dense、moe、GLM、DeepSeek-V4、Qwen3 系列、Qwen3.6、Kimi K3 与 dspark。V4 建议 transformers&gt;=5.12.0；长 prefill 自动使用分块 indexer/attention。</td></tr>
+            <tr><td><code>--model_type</code></td><td>auto</td><td>支持 dense、moe、GLM、DeepSeek-V4、Qwen3 系列、Kimi K3、IQuest-Q1 与 dspark。DeepSeek-V4.1 Flash / 1214 使用 <code>deepseek_v41</code>，Kimi-K3.1-Pro 使用 <code>kimi_k31</code>。这两个版本限文本，L1 / full 固定 PP、grouped_dual、dequantize，L2 回放 L1 缓存。Boundary 不启用 KV cache，逐步生成会重复计算完整前缀。</td></tr>
             <tr><td><code>--dspark_sample</code></td><td>空（必需）</td><td>DSpark verifier hidden-state .pt；包含 input_ids、hidden_states、loss_mask 等。</td></tr>
             <tr><td><code>--dspark_seed</code></td><td>0</td><td>DSpark anchor/noise 确定性采样 seed。</td></tr>
             <tr><td><code>--dspark_max_anchors</code></td><td>8</td><td>DSpark 单次诊断最大 anchor 数，工具会按样本和 config 自动下调。</td></tr>
@@ -1082,6 +839,7 @@
             <tr><td><code>--captured_request_json</code></td><td>自动发现</td><td>与现场响应配对的 vLLM 请求 JSON；响应不含 prompt_token_ids 时，从 token-ID 数组 prompt 取得精确输入。留空自动寻找同目录 logprob_request.json。</td></tr>
             <tr><td><code>--boundary_logits_cos_threshold</code><br><code>--boundary_logits_kl_threshold</code><br><code>--boundary_logits_margin_threshold</code></td><td>cos .99 / KL .05 / margin .05</td><td>偶现 logits boundary 的明显偏差与低 margin flip 阈值；不影响必现流程。</td></tr>
             <tr><td><code>--no_ref</code></td><td>false</td><td>Quant-only boundary；适合量化模型独占全部 NPU。</td></tr>
+            <tr><td><code>--sampling_trace_steps</code></td><td>0</td><td>Boundary 必现模式下，跟踪每次生成的前 1–256 步，0 关闭。偶现 logits 回放不执行采样。</td></tr>
             <tr><td><code>--num_runs</code></td><td>1</td><td>同一 prompt 总生成次数；每次完整结果都会归档。</td></tr>
             <tr><td><code>--concurrency</code></td><td>1</td><td>每个纯 Transformers generate batch 的并发样本数。</td></tr>
             <tr><td><code>--print_full_output</code></td><td>false</td><td>Boundary/inference 在终端打印每次生成的完整文本；报告文件始终保存完整结果。</td></tr>
@@ -1101,18 +859,19 @@
     </section>
   </main>
 
-  <footer>acc_bench · Quantization accuracy alignment on Ascend NPU</footer>
+  <footer>Accuracy Bench · 模型量化精度诊断</footer>
 
   <script>
     (function () {
       "use strict";
 
       var ids = [
+        "activationProfile", "samplingTraceSteps", "logitsTopK", "logitsMaxPositions",
         "refModel", "quantModel", "mode", "modelType", "visibleDevices",
         "modelSizeB", "perDeviceMemory", "refDevices", "quantDevices",
         "compareMode", "prefillParallel", "glmAttnQueryBlock", "glmAttnSelectedBlock", "deepseekV4QueryBlock", "deepseekV4KeyBlock", "chatTemplateMode", "kimiKdaBackend", "layersPerShard",
         "qwen4QueryBlock", "qwen4TpMinTokens",
-        "quantMethod", "dtype", "activationQuantType", "activationQuantBackend", "activationQuantGroupSize", "cacheTopK", "cacheDir", "mlaFine",
+        "quantMethod", "dtype", "l2ActivationQuant", "activationQuantType", "activationQuantBackend", "activationQuantGroupSize", "cacheTopK", "cacheDir", "mlaFine",
         "outputDir", "prompt", "rawPromptFile", "promptFile", "requestJson", "boundaryIssueMode", "capturedLogitsJson", "capturedRequestJson", "numRuns", "concurrency",
         "maxNewTokens", "noRef", "frameworkReproduced", "stopOnFirstBadcase",
         "repeat4gramMax", "nonprintableMax",
@@ -1129,7 +888,7 @@
       var copyCommand = document.getElementById("copyCommand");
       var applyRecommendation = document.getElementById("applyRecommendation");
       var dsparkFields = document.getElementById("dsparkFields");
-        var promptField = document.getElementById("promptField");
+      var promptField = document.getElementById("promptField");
       var rawPromptFileField = document.getElementById("rawPromptFileField");
       var boundaryFields = document.getElementById("boundaryFields");
       var boundaryRequestField = document.getElementById("boundaryRequestField");
@@ -1148,6 +907,7 @@
         glm_mla: "GLM MLA",
         glm_moe_dsa: "GLM MoE + DSA",
         deepseek_v4: "DeepSeek-V4 MoE",
+        deepseek_v41: "DeepSeek-V4.1 Flash / 1214",
         qwen3: "Qwen3",
         qwen3_moe: "Qwen3 MoE",
         qwen3_5_moe: "Qwen3.5 MoE",
@@ -1156,18 +916,187 @@
         qwen3_6_moe: "Qwen3.6 MoE",
         qwen3_vl: "Qwen3 VL",
         kimi_k3: "Kimi K3",
+        kimi_k31: "Kimi-K3.1-Pro",
+        iquest_q1: "IQuest-Q1",
         dspark: "Standalone DSpark"
       };
 
+      var dialog = document.getElementById("commandDialog");
+      var dialogCopy = document.getElementById("dialogCopy");
+      var presets = document.getElementById("templates");
+      var modeChoices = document.querySelectorAll("[data-mode]");
+      var compact = window.matchMedia("(max-width:960px)");
+      var copyTimer;
+
+      function usingRef() {
+        return el.mode.value !== "boundary" ||
+          (el.boundaryIssueMode.value !== "intermittent" && el.noRef.value === "false");
+      }
+
+      function renderDevices(compare, mode) {
+        var physical = visibleIds();
+        var quant = parseLogicalDevices(el.quantDevices.value.trim()) || [];
+        var ref = parseLogicalDevices(el.refDevices.value.trim()) || [];
+        var boundary = mode === "boundary";
+        if (compare !== "grouped_dual" || mode === "l2") {
+          ref = ref.slice(0,1);
+          quant = quant.slice(0,1);
+        }
+        var valid = /^\d+(,\d+)*$/.test(el.visibleDevices.value.trim()) &&
+          !hasDuplicates(physical.map(Number)) && (boundary || (ref.length && quant.length &&
+            ref.concat(quant).every(function (n) { return n < physical.length; }) &&
+            !hasDuplicates(ref.concat(quant))));
+        var chips = document.getElementById("deviceChips");
+        var legend = document.getElementById("deviceLegend");
+        chips.replaceChildren();
+        legend.replaceChildren();
+        document.getElementById("deviceCount").textContent = valid ? physical.length + " 张可见 NPU" : "请检查卡号";
+        if (!valid) {
+          chips.textContent = "映射待确认";
+          return;
+        }
+        var counts = {ref:0,quant:0,all:0,idle:0};
+        physical.slice(0,32).forEach(function (id,i) {
+          var role = boundary ? "all" : ref.includes(i) ? "ref" : quant.includes(i) ? "quant" : "idle";
+          counts[role] += 1;
+          var cell = document.createElement("span");
+          cell.className = "device " + role;
+          var label = document.createElement("b");
+          label.textContent = "NPU " + id;
+          cell.append(label,"npu:" + i);
+          chips.appendChild(cell);
+        });
+        if (physical.length > 32) chips.append("仅显示前 32 卡");
+        var roles = {ref:"Ref",quant:"Quant",all:usingRef() ? "Ref 与 Quant 分次使用" : "Quant",idle:"未分配"};
+        Object.keys(counts).forEach(function (role) {
+          if (!counts[role]) return;
+          var item = document.createElement("span");
+          item.className = role;
+          item.append(document.createElement("i"),roles[role] + " " + counts[role]);
+          legend.appendChild(item);
+        });
+      }
+
+      function updateModeSelector() {
+        // Five buttons on wide screens share one native select on mobile.
+        el.mode.tabIndex = compact.matches ? 0 : -1;
+        el.mode.parentElement.setAttribute("aria-hidden", String(!compact.matches));
+      }
+      compact.addEventListener("change",updateModeSelector);
+      updateModeSelector();
+      modeChoices.forEach(function (choice) {
+        choice.addEventListener("click", function () {
+          el.mode.value = choice.dataset.mode;
+          buildCommand();
+        });
+      });
+
+      function renderContext(type, mode, compare) {
+        var replay = mode === "boundary" && el.boundaryIssueMode.value === "intermittent";
+        modeChoices.forEach(function (choice) {
+          choice.disabled = el.mode.disabled;
+          choice.setAttribute("aria-pressed",String(choice.dataset.mode === mode));
+        });
+        document.getElementById("modelHint").textContent = mode === "screening" ? "无需 NPU"
+          : type === "auto" ? "Linux 绝对路径" : (modelLabels[type] || type);
+        var capabilities = document.getElementById("modelCapabilities");
+        capabilities.hidden = mode === "screening";
+        capabilities.textContent = modelCapabilities(type, mode, replay);
+        document.getElementById("inputHint").textContent = replay ? "直接复用 input_ids"
+          : mode === "boundary" ? "结构化请求 · 模板渲染一次"
+          : type === "dspark" ? "Verifier 样本"
+          : el.rawPromptFile.value.trim() ? (isAbsoluteLinuxPath(el.rawPromptFile.value.trim()) ? "读取文件" : "标准输入")
+          : el.chatTemplateMode.value === "always" ? "套用模型模板" : "原样文本";
+        var qdq = mode === "l2" ? el.l2ActivationQuant.value : (el.activationQuantType.value ? "on" : "off");
+        document.getElementById("scopeLabel").textContent = mode === "screening" ? "检查预期类型"
+          : mode === "boundary" ? "Transformers 回放"
+          : type === "dspark" ? "Draft 对齐"
+          : qdq === "auto" ? "沿用 L1 缓存"
+          : qdq === "on" ? "权重 + 激活伪量化" : "仅权重";
+        if (mode !== "screening") renderDevices(compare, mode);
+      }
+
+      function updateCopyButtons(label) {
+        clearTimeout(copyTimer);
+        dialogCopy.disabled = copyCommand.disabled;
+        [copyCommand, dialogCopy].forEach(function (button) { button.querySelector("span").textContent = label; });
+      }
+
+      function renderCommand(lines, mode, valid) {
+        // No HTML interpolation. Highlight only the command header, never
+        // parse a long, user-provided heredoc as shell syntax.
+        var parts = document.createDocumentFragment();
+        var content = lines.join("\n");
+        var delimiter = content.indexOf(" <<'");
+        var body = delimiter >= 0 ? content.indexOf("\n", delimiter) : -1;
+        var end = body >= 0 ? body : content.length;
+        end = Math.min(16384, end);
+        var flags = /--[a-z_0-9]+|\b[A-Z_]{4,}(?==)|<[^<>\n]*>|'[^'\n]*'/g;
+        var match, head = content.slice(0,end), index = 0;
+        while ((match = flags.exec(head))) {
+          parts.append(head.slice(index,match.index));
+          var mark = document.createElement("span");
+          mark.className = match[0].startsWith("'") ? "path" : match[0].startsWith("<") ? "missing" : "flag";
+          mark.textContent = match[0];
+          parts.appendChild(mark);
+          index = flags.lastIndex;
+        }
+        parts.append(content.slice(index));
+        output.replaceChildren(parts);
+        document.getElementById("commandMeta").textContent = "Bash  /  " + (valid ? "run_accuracy_check.py" : "草稿 · 待完善");
+        document.getElementById("commandMode").textContent = "--mode " + mode;
+      }
+
+      document.getElementById("expandCommand").addEventListener("click", function () {
+        document.getElementById("dialogOutput").replaceChildren(...output.cloneNode(true).childNodes);
+        dialog.showModal();
+      });
+      document.getElementById("dialogClose").addEventListener("click", function () { dialog.close(); });
+      document.addEventListener("click", function (e) {
+        if (!presets.contains(e.target)) presets.open = false;
+      });
+      document.addEventListener("keydown", function (e) {
+        if (e.key === "Escape" && presets.open) {
+          presets.open = false;
+          presets.querySelector("summary").focus();
+        }
+      });
+      var navLinks = Array.from(document.querySelectorAll(".topnav a"));
+      function activeSection() {
+        var current = navLinks.filter(function (link) {
+          return document.querySelector(link.hash).getBoundingClientRect().top <= 100;
+        }).pop() || navLinks[0];
+        navLinks.forEach(function (link) {
+          if (link === current) link.setAttribute("aria-current","location");
+          else link.removeAttribute("aria-current");
+        });
+      }
+      window.addEventListener("scroll", activeSection, {passive:true});
+      document.querySelector('a[href="#parameters"]').addEventListener("click", function () {
+        document.getElementById("paramSearch").focus({preventScroll:true});
+      });
+      var commandJump = document.querySelector(".mobile-command");
+      new IntersectionObserver(function (entries) {
+        commandJump.hidden = entries[0].isIntersecting;
+      }).observe(document.getElementById("commandPanel"));
+
       function pathText() {
-        return (el.refModel.value + " " + el.quantModel.value).toLowerCase();
+        return ((usingRef() ? el.refModel.value : "") + " " + el.quantModel.value).toLowerCase();
       }
 
       function inferModelType() {
         if (el.modelType.value !== "auto") return el.modelType.value;
-        var p = pathText();
+        return inferFromPath(pathText());
+      }
+
+      function inferFromPath(p) {
+        if (/iquest[-_. ]?q1(?:$|[^a-z0-9])/.test(p)) return "iquest_q1";
         if (p.indexOf("dspark") !== -1 || p.indexOf("speculator") !== -1) return "dspark";
-        if (p.indexOf("kimi") !== -1 || p.indexOf("moonshot") !== -1 || p.indexOf("k3") !== -1) return "kimi_k3";
+        // Match revision names before their legacy families, without treating
+        // an unrelated 1214 date or a K3-128K window as a version number.
+        if (/(?:deepseek|(?:^|[^a-z0-9])ds)[_ .-]*v?4[._-]?1(?:$|[^a-z0-9])/.test(p)) return "deepseek_v41";
+        if (/(?:kimi|moonshot)[_ .-]*k?3[._-]?1(?:$|[^a-z0-9])|(?:^|[^a-z0-9])k3[._-]?1(?:$|[^a-z0-9])/.test(p)) return "kimi_k31";
+        if (/(?:kimi|moonshot)[_ .-]*k?3(?:$|[^a-z0-9])|(?:^|[\/_. -])k3(?:$|[^a-z0-9])/.test(p)) return "kimi_k3";
         if (/qwen[-_. ]?3[._-]?8|qwen4[_-]?exp/.test(p)) return "qwen4_exp";
         if (/qwen[-_. ]?3[._-]?6/.test(p)) return "qwen3_6_moe";
         if (/qwen[-_. ]?3[._-]?5/.test(p)) return "qwen3_5_moe";
@@ -1181,7 +1110,32 @@
       }
 
       function isMoe(type) {
-        return ["moe", "glm_moe_dsa", "deepseek_v4", "qwen3_moe", "qwen3_5_moe", "qwen3_6", "qwen3_6_moe", "qwen4_exp", "kimi_k3"].indexOf(type) !== -1;
+        return ["moe", "glm_moe_dsa", "deepseek_v4", "deepseek_v41", "qwen3_moe", "qwen3_5_moe", "qwen3_6", "qwen3_6_moe", "qwen4_exp", "kimi_k3", "kimi_k31", "iquest_q1"].indexOf(type) !== -1;
+      }
+
+      function fullPrefixModel(type) {
+        return type === "deepseek_v41" || type === "kimi_k31";
+      }
+
+      function supportsTP(type) {
+        return ["auto", "glm_moe_dsa", "deepseek_v4", "qwen4_exp"].includes(type);
+      }
+
+      function modelCapabilities(type, mode, replay) {
+        if (mode === "screening") return "";
+        if (type === "dspark") return "独立草稿模型只做 L1 样本对齐，不支持逐层激活诊断、采样追踪或 TP。";
+        var prefix = fullPrefixModel(type) ? "仅文本 · PP · " : "";
+        if (mode === "boundary") {
+          var note = replay ? "偶现回放对齐相同位置的分数，不执行采样。" : "必现生成可开启采样追踪，核对 LM Head 和温度缩放前后的分数。";
+          if (fullPrefixModel(type)) note += replay ? "整段前缀一次回放，不启用 KV cache。" : "不启用 KV cache，每步重算完整前缀，长输出较慢。";
+          return prefix + note;
+        }
+        if (mode === "l2") return prefix + "L2 读取同输入的 L1 缓存。激活热力图需在 L1 或 full 时采集。";
+        if (fullPrefixModel(type)) prefix += "grouped_dual · dequantize。";
+        else if (type === "qwen4_exp") prefix = "仅文本 · TP 只并行 QSA indexer。";
+        else if (type === "glm_moe_dsa" || type === "deepseek_v4") prefix = "TP 仅加速长 prefill，层仍按 PP 放置。";
+        else if (type !== "auto") prefix = "按层分片 PP。";
+        return prefix + "可开启逐层激活诊断，报告展示实际捕获的投影输入、FFN / MoE 输入和层输出。";
       }
 
       function inferredModelSizeB() {
@@ -1210,9 +1164,9 @@
         } else if (mode === "l2" || type === "dspark") {
           cards = 2;
         } else if (isMoe(type)) {
-          var familyBase = type === "deepseek_v4"
+          var familyBase = (type === "deepseek_v4" || type === "deepseek_v41")
             ? 16
-            : ((type === "kimi_k3" || type === "glm_moe_dsa") ? 8 : 4);
+            : ((type === "kimi_k3" || type === "kimi_k31" || type === "glm_moe_dsa" || type === "iquest_q1") ? 8 : 4);
           if (sizeInfo && sizeInfo.value > 80) familyBase = Math.max(familyBase, 8);
           cards = evenAtLeastTwo(familyBase * 64 / memory);
         } else if (sizeInfo) {
@@ -1275,11 +1229,30 @@
 
       function updateModeFields(type, mode, compare, dspark) {
         var l1Flow = ["l1", "full"].indexOf(mode) !== -1;
+        var boundary = mode === "boundary";
+        var replay = boundary && el.boundaryIssueMode.value === "intermittent";
+        var screening = mode === "screening";
+        setFieldVisibility("refModelField", usingRef());
+        setFieldVisibility("issueField", boundary);
+        setFieldVisibility("noRefField", boundary && !replay);
+        setFieldVisibility("modelTypeField", !screening);
+        setFieldVisibility("modelSizeField", l1Flow && !dspark);
+        setFieldVisibility("deviceSection", !screening);
+        setFieldVisibility("refDeviceField", !boundary);
+        setFieldVisibility("quantDeviceField", !boundary);
+        setFieldVisibility("inputSection", !screening);
+        setFieldVisibility("plainInput", !screening && !boundary && !dspark);
+        setFieldVisibility("generationFields", boundary && !replay);
+        setFieldVisibility("logitsFields", l1Flow && !dspark);
+        document.getElementById("physicalField").classList.toggle("wide", !l1Flow || dspark);
+        document.getElementById("modelTypeField").classList.toggle("wide", !l1Flow || dspark);
+        document.getElementById("issueField").classList.toggle("wide", replay);
+        el.frameworkReproduced.parentElement.classList.toggle("wide", replay);
         var l2Flow = mode === "l2";
         var longPrefillFlow = l1Flow || mode === "boundary";
         var grouped = compare === "grouped_dual";
         setFieldVisibility("compareModeField", l1Flow && !dspark);
-        setFieldVisibility("prefillParallelField", longPrefillFlow && !dspark);
+        setFieldVisibility("prefillParallelField", longPrefillFlow && supportsTP(type));
         setFieldVisibility("qwen4QueryBlockField", longPrefillFlow && type === "qwen4_exp" && !dspark);
         setFieldVisibility("qwen4TpMinTokensField", longPrefillFlow && type === "qwen4_exp" && !dspark);
         setFieldVisibility("glmAttnQueryBlockField", longPrefillFlow && type === "glm_moe_dsa" && !dspark);
@@ -1289,47 +1262,70 @@
         setFieldVisibility("layersPerShardField", l1Flow && !dspark);
         setFieldVisibility("perDeviceMemoryField", l1Flow && !dspark);
         setFieldVisibility("quantMethodField", l1Flow || l2Flow);
-        setFieldVisibility("activationQuantField", l1Flow && !dspark);
-        setFieldVisibility("activationQuantBackendField", l1Flow && !dspark && !!el.activationQuantType.value);
+        setFieldVisibility("l2ActivationQuantField", l2Flow && !dspark);
+        setFieldVisibility("activationProfileField", l1Flow && !dspark);
+        var l2ActivationOn = l2Flow && el.l2ActivationQuant.value === "on";
+        // L2 may require a nonempty QDQ scheme even when L1 was weight-only.
+        // Keep L1's setting intact when returning from the L2 form.
+        if (l2ActivationOn && !("l1Value" in el.activationQuantType.dataset)) {
+          el.activationQuantType.dataset.l1Value = el.activationQuantType.value;
+        } else if (!l2ActivationOn && "l1Value" in el.activationQuantType.dataset) {
+          el.activationQuantType.value = el.activationQuantType.dataset.l1Value;
+          delete el.activationQuantType.dataset.l1Value;
+        }
+        el.activationQuantType.options[0].disabled = l2ActivationOn;
+        if (l2ActivationOn && !el.activationQuantType.value) el.activationQuantType.value = "AUTO";
+        el.activationQuantType.disabled = dspark || !(l1Flow || l2ActivationOn);
+        el.activationQuantBackend.disabled = el.activationQuantType.disabled || !el.activationQuantType.value;
+        el.activationQuantGroupSize.disabled = el.activationQuantType.disabled || el.activationQuantType.value !== "W4A4_INT4_PER_GROUP";
+        setFieldVisibility("activationQuantField", (l1Flow || l2ActivationOn) && !dspark);
+        setFieldVisibility("activationQuantBackendField", !dspark && ((l1Flow && !!el.activationQuantType.value) || l2ActivationOn));
         setFieldVisibility(
           "activationQuantGroupSizeField",
-          l1Flow && !dspark && el.activationQuantType.value === "W4A4_INT4_PER_GROUP"
+          (l1Flow || l2ActivationOn) && !dspark && el.activationQuantType.value === "W4A4_INT4_PER_GROUP"
         );
         setFieldVisibility("cacheTopKField", l1Flow && !dspark);
         setFieldVisibility("cacheDirField", (l1Flow || l2Flow) && !dspark);
         setFieldVisibility("targetLayersField", l2Flow);
         setFieldVisibility("mlaFineField", l2Flow);
         setFieldVisibility("l2WorkflowNote", l2Flow);
-        setFieldVisibility("rotationMatrixField", (l1Flow || l2Flow) && !dspark);
-        setFieldVisibility("expertChunkField", mode === "boundary" || (l1Flow && grouped && !dspark));
+        setFieldVisibility("rotationMatrixField", (l1Flow || l2Flow || screening) && !dspark);
+        setFieldVisibility("expertChunkField", (boundary && !replay) || (l1Flow && grouped && !dspark));
         setFieldVisibility("frameworkBadOutputField", mode === "boundary");
         setFieldVisibility("boundaryFields", mode === "boundary");
-        var intermittentBoundary = mode === "boundary" && el.boundaryIssueMode.value === "intermittent";
-        setFieldVisibility("capturedLogitsField", intermittentBoundary);
-        setFieldVisibility("capturedRequestField", intermittentBoundary);
-        setFieldVisibility("boundaryRequestField", mode === "boundary" && !intermittentBoundary);
+        setFieldVisibility("capturedLogitsField", replay);
+        setFieldVisibility("capturedRequestField", replay);
+        setFieldVisibility("boundaryRequestField", boundary && !replay);
+        setFieldVisibility("samplingTraceField", boundary && !replay);
         setFieldVisibility("rawPromptFileField", ["l1", "l2", "full"].indexOf(mode) !== -1 && !dspark);
         setFieldVisibility("chatTemplateModeField", mode !== "screening" && mode !== "boundary" && !dspark);
         // Boundary uses structured messages and the default auto renderer;
         // never expose a stale L1/L2/full selection as if it affected boundary.
         el.chatTemplateMode.disabled = mode === "boundary";
-        if (mode === "boundary") el.chatTemplateMode.value = "auto";
         setFieldVisibility("advancedOptions", mode === "boundary" || (l1Flow && grouped && !dspark));
         var kimiL1 = type === "kimi_k3" && l1Flow;
         setFieldVisibility("kimiKdaField", kimiL1);
         refDevicesLabel.textContent = l2Flow ? "Ref 设备（L2 单卡）" : "Ref 逻辑设备";
         quantDevicesLabel.textContent = l2Flow ? "Quant 设备（L2 单卡）" : "Quant 逻辑设备";
-        refDevicesHint.textContent = l2Flow
-          ? "L2 只使用列表中的第一张卡。"
-          : "L1 grouped_dual 可填写多张逻辑卡。";
-        quantDevicesHint.textContent = l2Flow
-          ? "L2 只使用列表中的第一张卡。"
-          : "L1 grouped_dual 可填写多张逻辑卡。";
+        refDevicesHint.textContent = quantDevicesHint.textContent = grouped && !l2Flow
+          ? "grouped_dual 可填写多张逻辑卡。"
+          : "仅使用列表中的第一张卡。";
       }
 
-      function addStatus(text, kind) {
+      function addStatus(text, kind, field) {
         var li = document.createElement("li");
-        li.textContent = text;
+        if (field && el[field]) {
+          var action = document.createElement("button");
+          action.type = "button";
+          action.textContent = text;
+          action.addEventListener("click", function () {
+            var parent = el[field].closest("details");
+            if (parent) parent.open = true;
+            el[field].scrollIntoView({block:"center"});
+            el[field].focus({preventScroll:true});
+          });
+          li.appendChild(action);
+        } else li.textContent = text;
         if (kind) li.className = kind;
         statusList.appendChild(li);
       }
@@ -1348,6 +1344,7 @@
         list.push({ field: field, message: message });
         var node = el[field];
         if (!node || node.classList.contains("invalid")) return;
+        if (!node.value.trim() && !node.dataset.touched) return;
         node.classList.add("invalid");
         node.setAttribute("aria-invalid", "true");
         var hint = document.createElement("span");
@@ -1374,22 +1371,32 @@
         var errors = [];
         var warnings = [];
         var dspark = type === "dspark";
-        var ref = el.refModel.value.trim();
+        var ref = usingRef() ? el.refModel.value.trim() : "";
         var quant = el.quantModel.value.trim();
-        var refRequired = ["l1", "l2", "full", "screening"].indexOf(mode) !== -1 || type === "dspark" || (mode === "boundary" && el.noRef.value === "false");
+        var refRequired = ["l1", "l2", "full", "screening"].indexOf(mode) !== -1 || type === "dspark" || (mode === "boundary" && usingRef());
 
         if (refRequired && !ref) addIssue(errors, "refModel", "该模式必须填写 Ref 模型绝对路径");
         if (ref && !isAbsoluteLinuxPath(ref)) addIssue(errors, "refModel", "必须是以 / 开头且不含换行或占位符的 Linux 路径");
         if (!quant) addIssue(errors, "quantModel", "必须填写 Quant 模型绝对路径");
         if (quant && !isAbsoluteLinuxPath(quant)) addIssue(errors, "quantModel", "必须是以 / 开头且不含换行或占位符的 Linux 路径");
         if (ref && quant && ref === quant) addIssue(errors, "quantModel", "Ref 与 Quant 不能指向同一个 checkpoint");
+        if (mode !== "screening" && fullPrefixModel(type)) {
+          var refFamily = inferFromPath(ref.toLowerCase());
+          var quantFamily = inferFromPath(quant.toLowerCase());
+          if ([refFamily, quantFamily].some(function (family) { return family !== "auto" && family !== type; })) {
+            warnings.push("模型路径与所选版本可能不一致，请核对两侧 config.json 的架构和权重布局。");
+          }
+          if (mode === "boundary" && el.boundaryIssueMode.value !== "intermittent") {
+            warnings.push("此版本不使用 KV cache，每步重算完整前缀。建议先用较少的生成步数验证。");
+          }
+        }
 
         var physicalText = el.visibleDevices.value.trim();
         var physical = /^\d+(?:,\d+)*$/.test(physicalText)
           ? physicalText.split(",").map(function (item) { return Number(item); }) : null;
-        if (!physical) addIssue(errors, "visibleDevices", "格式应为逗号分隔的物理卡号，例如 8,9,10,11");
-        if (physical && physical.length < 2 && mode !== "boundary") addIssue(errors, "visibleDevices", "ref/quant 对比至少需要 2 张物理卡");
-        if (physical && hasDuplicates(physical)) addIssue(errors, "visibleDevices", "物理卡号不能重复");
+        if (mode !== "screening" && !physical) addIssue(errors, "visibleDevices", "格式应为逗号分隔的物理卡号，例如 8,9,10,11");
+        if (physical && physical.length < 2 && mode !== "boundary" && mode !== "screening") addIssue(errors, "visibleDevices", "ref/quant 对比至少需要 2 张物理卡");
+        if (mode !== "screening" && physical && hasDuplicates(physical)) addIssue(errors, "visibleDevices", "物理卡号不能重复");
         if (physical && ["l1", "full"].indexOf(mode) !== -1 && compare === "grouped_dual" && physical.length % 2 !== 0) {
           addIssue(errors, "visibleDevices", "grouped_dual 要求偶数张卡，供 ref/quant 等分");
         }
@@ -1425,7 +1432,7 @@
         if (!dspark && ["l1", "full"].indexOf(mode) !== -1 && (!Number.isFinite(memory) || memory < 8 || memory > 256)) {
           addIssue(errors, "perDeviceMemory", "每卡可用显存必须在 8–256 GB 之间");
         }
-        if (el.modelSizeB.value.trim()) {
+        if (["l1", "full"].includes(mode) && !dspark && el.modelSizeB.value.trim()) {
           var size = Number(el.modelSizeB.value);
           if (!Number.isFinite(size) || size <= 0) addIssue(errors, "modelSizeB", "模型规模必须是大于 0 的数字");
         }
@@ -1452,10 +1459,10 @@
         if (!dspark && ["l1", "full"].indexOf(mode) !== -1 && (!/^\d+$/.test(el.cacheTopK.value) || Number(el.cacheTopK.value) < 0)) {
           addIssue(errors, "cacheTopK", "cache_top_k 必须是非负整数");
         }
-        if (!dspark && (mode === "boundary" || (["l1", "full"].indexOf(mode) !== -1 && compare === "grouped_dual")) && el.expertChunkSize.value && (!/^\d+$/.test(el.expertChunkSize.value) || Number(el.expertChunkSize.value) < 1)) {
+        if (!dspark && ((mode === "boundary" && el.boundaryIssueMode.value !== "intermittent") || (["l1", "full"].indexOf(mode) !== -1 && compare === "grouped_dual")) && el.expertChunkSize.value && (!/^\d+$/.test(el.expertChunkSize.value) || Number(el.expertChunkSize.value) < 1)) {
           addIssue(errors, "expertChunkSize", "expert_chunk_size 必须是大于 0 的整数");
         }
-        if (!dspark && ["l1", "full"].indexOf(mode) !== -1 && el.activationQuantType.value === "W4A4_INT4_PER_GROUP" && (!/^\d+$/.test(el.activationQuantGroupSize.value) || Number(el.activationQuantGroupSize.value) < 1)) {
+        if (!dspark && (["l1", "full"].includes(mode) || (mode === "l2" && el.l2ActivationQuant.value === "on")) && el.activationQuantType.value === "W4A4_INT4_PER_GROUP" && (!/^\d+$/.test(el.activationQuantGroupSize.value) || Number(el.activationQuantGroupSize.value) < 1)) {
           addIssue(errors, "activationQuantGroupSize", "activation_quant_group_size 必须是大于 0 的整数");
         }
         if (["l1", "full"].indexOf(mode) !== -1 && type === "kimi_k3" && ["chunk", "fused_recurrent"].indexOf(el.kimiKdaBackend.value) !== -1) {
@@ -1481,15 +1488,16 @@
           }
         }
         var rotation = el.rotationMatrix.value.trim();
-        if (!dspark && ["l1", "l2", "full"].indexOf(mode) !== -1 && rotation && !isAbsoluteLinuxPath(rotation)) {
+        if (!dspark && ["l1", "l2", "full", "screening"].indexOf(mode) !== -1 && rotation && !isAbsoluteLinuxPath(rotation)) {
           addIssue(errors, "rotationMatrix", "旋转矩阵必须是以 / 开头的 Linux 绝对路径");
         }
-        var promptFile = el.promptFile.value.trim() || el.rawPromptFile.value.trim();
+        var promptFile = mode === "boundary" ? el.promptFile.value.trim() : el.rawPromptFile.value.trim();
         var directRequest = el.requestJson.value.trim();
         var intermittentBoundary = mode === "boundary" && el.boundaryIssueMode.value === "intermittent";
+        var requestData;
         if (mode === "boundary" && !intermittentBoundary && directRequest) {
           try {
-            var requestData = JSON.parse(directRequest);
+            requestData = JSON.parse(directRequest);
             if (Array.isArray(requestData)) requestData = { messages: requestData };
             if (!requestData || typeof requestData !== "object" || Array.isArray(requestData) || typeof requestData.model !== "string" || !requestData.model.trim() || !Array.isArray(requestData.messages) || !requestData.messages.length) {
               addIssue(errors, "requestJson", "Boundary 请求必须包含非空 model 和 messages 数组");
@@ -1497,6 +1505,9 @@
               requestData.messages.forEach(function (message, index) {
                 if (!message || typeof message !== "object" || typeof message.role !== "string" || (!("content" in message) && !message.tool_calls)) {
                   addIssue(errors, "requestJson", "messages[" + index + "] 必须包含 role 和 content/tool_calls");
+                } else if (fullPrefixModel(type) && Array.isArray(message.content) &&
+                           message.content.some(function (part) { return !part || part.type !== "text"; })) {
+                  addIssue(errors, "requestJson", "当前模型仅支持文本，请移除 messages[" + index + "] 的非文本内容。");
                 }
               });
               ["max_tokens", "max_new_tokens"].forEach(function (key) {
@@ -1512,9 +1523,6 @@
         if (mode === "boundary" && !intermittentBoundary && directRequest && promptFile) {
           warnings.push("同时填写了直接 JSON 与文件路径，将优先使用直接 JSON");
         }
-        if (el.chatTemplateMode.value === "never" && mode === "boundary" && !intermittentBoundary && directRequest) {
-          addIssue(errors, "requestJson", "chat_template_mode=never 时不能使用 structured messages；请改用已渲染的 Prompt/TXT");
-        }
         if (mode === "boundary" && !intermittentBoundary && promptFile && !isAbsoluteLinuxPath(promptFile)) {
           addIssue(errors, "promptFile", "请求文件必须是 Linux 绝对路径（支持 .json、.txt、.prompt）");
         }
@@ -1526,17 +1534,40 @@
           if (capturedRequestPath && !isAbsoluteLinuxPath(capturedRequestPath)) addIssue(errors, "capturedRequestJson", "配对 request JSON 必须是 Linux 绝对路径");
           if (directRequest || promptFile) warnings.push("偶现模式以 captured logits JSON 为唯一输入，忽略 Boundary 请求/Prompt 文件");
         }
-        if (mode === "boundary" && (!/^\d+$/.test(el.numRuns.value) || Number(el.numRuns.value) < 1)) {
+        if (mode === "boundary" && !intermittentBoundary && (!/^\d+$/.test(el.numRuns.value) || Number(el.numRuns.value) < 1)) {
           addIssue(errors, "numRuns", "num_runs 必须是大于 0 的整数");
         }
-        if (mode === "boundary" && (!/^\d+$/.test(el.concurrency.value) || Number(el.concurrency.value) < 1)) {
+        if (mode === "boundary" && !intermittentBoundary && (!/^\d+$/.test(el.concurrency.value) || Number(el.concurrency.value) < 1)) {
           addIssue(errors, "concurrency", "concurrency 必须是大于 0 的整数");
         }
-        if (mode === "boundary" && Number(el.concurrency.value) > Number(el.numRuns.value)) {
+        if (mode === "boundary" && !intermittentBoundary && Number(el.concurrency.value) > Number(el.numRuns.value)) {
           warnings.push("concurrency 大于 num_runs，实际 batch 会自动缩小到总运行次数");
         }
-        if (mode === "boundary" && el.maxNewTokens.value && Number(el.maxNewTokens.value) * Number(el.concurrency.value) > 65536) {
-          warnings.push("max_new_tokens × concurrency 很大，请确认 16 卡 KV cache 余量");
+        if (mode === "boundary" && !intermittentBoundary) {
+          if (el.maxNewTokens.value && (!/^\d+$/.test(el.maxNewTokens.value) || +el.maxNewTokens.value < 1)) {
+            addIssue(errors, "maxNewTokens", "最大生成 token 数必须是正整数");
+          }
+          ["repeat4gramMax", "nonprintableMax"].forEach(function (id) {
+            if (el[id].value && (+el[id].value < 0 || +el[id].value > 1)) {
+              addIssue(errors, id, "阈值必须在 0 和 1 之间");
+            }
+          });
+          var maxTokens = Number(el.maxNewTokens.value) || (requestData && (requestData.max_new_tokens || requestData.max_tokens)) || 1024;
+          if (!fullPrefixModel(type) && maxTokens * Math.min(Number(el.concurrency.value), Number(el.numRuns.value)) > 65536) {
+            warnings.push("max_new_tokens × concurrency 较大，请确认 KV cache 显存余量");
+          }
+          var showSummary = !!requestData && !errors.some(function (issue) {
+            return issue.field === "requestJson" || issue.field === "maxNewTokens";
+          });
+          setFieldVisibility("requestSummary", showSummary);
+          if (showSummary) {
+            var source = el.maxNewTokens.value ? "手动覆盖" : (requestData.max_new_tokens || requestData.max_tokens) ? "请求 JSON" : "工具默认";
+            var summary = [requestData.messages.length + " 条消息", "最多生成 " + maxTokens + " tokens（" + source + "）"];
+            ["temperature", "top_k", "top_p"].forEach(function (key) {
+              if (Number.isFinite(requestData[key])) summary.push(key + " = " + requestData[key]);
+            });
+            document.getElementById("requestSummary").textContent = summary.join(" · ");
+          }
         }
         if (mode === "boundary" && !intermittentBoundary && !directRequest && !promptFile) {
           addIssue(errors, "requestJson", "Boundary 需要填写完整结构化请求 JSON（含 model 和 messages）");
@@ -1548,20 +1579,31 @@
         if (outputDir && (/^[\-]/.test(outputDir) || /[\u0000\r\n<>]/.test(outputDir))) {
           addIssue(errors, "outputDir", "输出目录不能以 - 开头，也不能包含换行或占位符");
         }
-        if (physical && physical.length < recommendation.cards) {
+        if (!dspark && ["l1","full"].includes(mode)) {
+          if (el.logitsTopK.value && (!/^\d+$/.test(el.logitsTopK.value) || +el.logitsTopK.value < 1))
+            addIssue(errors, "logitsTopK", "Logits 候选数必须为正整数");
+          if (el.logitsMaxPositions.value && !/^\d+$/.test(el.logitsMaxPositions.value))
+            addIssue(errors, "logitsMaxPositions", "Logits 位置上限必须为非负整数");
+        }
+        if (mode !== "screening" && physical && physical.length < recommendation.cards) {
           warnings.push("当前 " + physical.length + " 卡低于推荐的 " + recommendation.cards + " 卡，可能 OOM 或明显变慢");
         }
-        if (type === "auto") warnings.push("无法从路径识别模型族；建议手动选择 model_type");
+        if (mode !== "screening" && quant && type === "auto") warnings.push("无法从路径识别模型族，运行时将按配置判断。");
+        if (mode !== "screening" && /(?:^|[^a-z0-9]|a\d+)c[48](?:$|[^a-z0-9])/i.test(quant)) {
+          warnings.push("路径包含 C4 / C8 标记。当前对照未单独复现部署框架的 KV Cache 量化，不能据此归因。");
+        }
         return { errors: errors, warnings: warnings };
       }
 
       function renderStatus(type, compare, mode, validation, recommendation) {
         var dspark = type === "dspark";
         statusList.innerHTML = "";
-        validation.errors.forEach(function (item) { addStatus(item.message, "error"); });
+        validation.errors.forEach(function (item) { addStatus(item.message, "error", item.field); });
         validation.warnings.forEach(function (message) { addStatus(message, ""); });
-        if (!validation.errors.length) addStatus("参数格式、路径与设备映射预检通过", "ok");
-        if (mode === "l2") {
+        if (!validation.errors.length) addStatus("参数格式预检通过", "ok");
+        if (mode === "screening") {
+          addStatus("仅检查模型目录与权重信息，无需 NPU。", "ok");
+        } else if (mode === "l2" && !dspark) {
           addStatus("L2 推荐 2 张物理卡：ref/quant 各使用 1 张", "ok");
           addStatus(
             el.targetLayers.value.trim()
@@ -1578,8 +1620,8 @@
           } else {
             addStatus("必现模式：使用完整结构化请求；tokenizer ChatTemplate 只渲染一次", "ok");
           }
-          addStatus("长 Prefill 并行：" + el.prefillParallel.value.toUpperCase(), "ok");
-          addStatus("Quant 总运行 " + (el.numRuns.value || "1") + " 次，每批并发 " + (el.concurrency.value || "1") + "，逐次结果全部归档", "ok");
+          addStatus("长 Prefill 并行：" + (supportsTP(type) ? el.prefillParallel.value.toUpperCase() : "PP"), "ok");
+          if (el.boundaryIssueMode.value !== "intermittent") addStatus("Quant 总运行 " + (el.numRuns.value || "1") + " 次，每批并发 " + (el.concurrency.value || "1") + "，逐次结果全部归档", "ok");
         } else if (type === "dspark") {
           addStatus("DSpark 推荐 2 张物理卡：ref/quant 各使用 1 张", "ok");
         } else {
@@ -1612,11 +1654,15 @@
 
         var valid = validation.errors.length === 0;
         preflightSummary.textContent = valid
-          ? "预检通过 · 命令可以复制运行"
-          : "预检失败 · " + validation.errors.length + " 项必须修正";
+          ? "格式预检通过" + (validation.warnings.length ? " · " + validation.warnings.length + " 条提醒" : "")
+          : "还需确认 " + validation.errors.length + " 项参数";
         preflightSummary.className = "preflight-summary " + (valid ? "ok" : "error");
         copyCommand.disabled = !valid;
-        copyCommand.textContent = valid ? "复制命令" : "修正后可复制";
+        var checks = document.getElementById("checks");
+        checks.className = "checks " + (valid ? "ok" : "error");
+        if (checks.dataset.valid !== String(valid)) checks.open = !valid;
+        checks.dataset.valid = String(valid);
+        updateCopyButtons(valid ? "复制命令" : "暂不可复制");
       }
 
       function line(flag, value) {
@@ -1627,8 +1673,16 @@
         var type = inferModelType();
         var dspark = type === "dspark";
         var mode = dspark ? "l1" : el.mode.value;
+        var replay = mode === "boundary" && el.boundaryIssueMode.value === "intermittent";
+        // Preserve a user's dense-mode selection across auto-detected MoE paths.
+        if (isMoe(type) && !el.compareMode.dataset.manual) el.compareMode.dataset.manual = el.compareMode.value;
+        if (!isMoe(type) && el.compareMode.dataset.manual) {
+          el.compareMode.value = el.compareMode.dataset.manual;
+          delete el.compareMode.dataset.manual;
+        }
         var compare = dspark ? "dual" : (isMoe(type) ? "grouped_dual" : el.compareMode.value);
-        var quantMethod = dspark ? "dequantize" : el.quantMethod.value;
+        var dequantOnly = dspark || type === "iquest_q1" || fullPrefixModel(type);
+        var quantMethod = dequantOnly ? "dequantize" : el.quantMethod.value;
         var commands = [];
         var args = [];
         var refPath = shellQuote(el.refModel.value, "<REF_MODEL_PATH>");
@@ -1646,15 +1700,13 @@
         recommendedCardCount = recommendation.cards;
 
         el.mode.disabled = dspark;
-        el.compareMode.disabled = dspark;
-        el.quantMethod.disabled = dspark;
-        el.activationQuantType.disabled = dspark || ["l1", "full"].indexOf(mode) === -1;
-        el.activationQuantBackend.disabled = el.activationQuantType.disabled || !el.activationQuantType.value;
-        el.activationQuantGroupSize.disabled = el.activationQuantType.disabled || el.activationQuantType.value !== "W4A4_INT4_PER_GROUP";
+        el.compareMode.disabled = dspark || isMoe(type);
+        if (isMoe(type)) el.compareMode.value = compare;
+        el.quantMethod.disabled = dequantOnly;
+        if (dequantOnly) el.quantMethod.value = "dequantize";
         if (dspark) {
           el.mode.value = "l1";
           el.compareMode.value = "dual";
-          el.quantMethod.value = "dequantize";
         }
         dsparkFields.classList.toggle("hidden", !dspark);
         dsparkFields.setAttribute("aria-hidden", dspark ? "false" : "true");
@@ -1663,22 +1715,26 @@
         // but do not expose three competing input paths in the guide.
         promptField.classList.toggle("hidden", dspark || mode === "screening" || mode === "boundary");
         updateModeFields(type, mode, compare, dspark);
+        renderContext(type, mode, compare);
 
-        commands.push("ASCEND_RT_VISIBLE_DEVICES=" + visible + " OMP_NUM_THREADS=8 \\");
+        if (mode !== "screening") commands.push("ASCEND_RT_VISIBLE_DEVICES=" + visible + " OMP_NUM_THREADS=8 \\");
         args.push("python3 run_accuracy_check.py --mode " + mode);
         // Boundary structured messages always use the model tokenizer's
         // template exactly once; ChatTemplate is a L1/L2/full input choice.
-        if (mode !== "boundary" && el.chatTemplateMode.value !== "auto") {
+        if (!dspark && mode !== "boundary" && mode !== "screening" && el.chatTemplateMode.value !== "auto") {
           args.push(line("--chat_template_mode", el.chatTemplateMode.value));
         }
         if (mode === "boundary") {
           args.push(line("--boundary_issue_mode", el.boundaryIssueMode.value || "reproducible"));
         }
 
-        if (mode !== "boundary" || (el.noRef.value === "false" && el.refModel.value.trim())) args.push(line("--ref_model", refPath));
+        if (usingRef()) args.push(line("--ref_model", refPath));
         args.push(line("--quant_model", quantPath));
-        if (["l1", "l2", "full"].indexOf(mode) !== -1) args.push(line("--model_type", type));
+        if (["l1", "l2", "full"].includes(mode) || (mode === "boundary" && fullPrefixModel(type))) {
+          args.push(line("--model_type", type));
+        }
 
+        if (mode === "screening") args.push(line("--dtype", el.dtype.value));
         if (mode === "l1" || mode === "full") {
           if (dspark) {
             args.push(line("--ref_device", firstDevice(el.refDevices.value, "npu:0")));
@@ -1694,7 +1750,7 @@
               args.push(line("--quant_device", firstDevice(el.quantDevices.value, "npu:1")));
             }
             args.push(line("--compare_mode", compare));
-            if (el.prefillParallel.value === "tp") args.push(line("--prefill_parallel", "tp"));
+            if (supportsTP(type) && el.prefillParallel.value === "tp") args.push(line("--prefill_parallel", "tp"));
             if (type === "qwen4_exp") {
               args.push(line("--qwen4_query_block", el.qwen4QueryBlock.value || "64"));
               args.push(line("--qwen4_tp_min_tokens", el.qwen4TpMinTokens.value || "1024"));
@@ -1712,6 +1768,9 @@
             args.push(line("--quant_method", quantMethod));
             args.push(line("--dtype", el.dtype.value));
             args.push(line("--per_device_memory", el.perDeviceMemory.value || "64"));
+            if (el.logitsTopK.value) args.push(line("--logits_top_k", el.logitsTopK.value));
+            if (el.logitsMaxPositions.value) args.push(line("--logits_max_positions", el.logitsMaxPositions.value));
+            if (el.activationProfile.value === "on") args.push(line("--activation_profile"));
             if (el.activationQuantType.value) {
               args.push(line("--activation_quant"));
               args.push(line("--activation_quant_type", el.activationQuantType.value));
@@ -1731,12 +1790,22 @@
           }
           args.push(line("--quant_method", quantMethod));
           args.push(line("--dtype", el.dtype.value));
+          if (el.l2ActivationQuant.value !== "auto") {
+            args.push(line("--l2_activation_quant", el.l2ActivationQuant.value));
+            if (el.l2ActivationQuant.value === "on") {
+              args.push(line("--activation_quant_type", el.activationQuantType.value || "AUTO"));
+              args.push(line("--activation_quant_backend", el.activationQuantBackend.value));
+              if (el.activationQuantType.value === "W4A4_INT4_PER_GROUP") {
+                args.push(line("--activation_quant_group_size", el.activationQuantGroupSize.value || "128"));
+              }
+            }
+          }
           if (el.mlaFine.value === "coarse") args.push(line("--no_mla_fine"));
         } else if (mode === "boundary") {
           var logicalIds = visibleIds().map(function (_, index) { return index; });
           args.push(line("--devices", "npu:" + logicalIds.join(",")));
           args.push(line("--dtype", el.dtype.value));
-          if (el.prefillParallel.value === "tp") args.push(line("--prefill_parallel", "tp"));
+          if (supportsTP(type) && el.prefillParallel.value === "tp") args.push(line("--prefill_parallel", "tp"));
           if (type === "qwen4_exp") {
             args.push(line("--qwen4_query_block", el.qwen4QueryBlock.value || "64"));
             args.push(line("--qwen4_tp_min_tokens", el.qwen4TpMinTokens.value || "1024"));
@@ -1749,20 +1818,23 @@
             args.push(line("--deepseek_v4_query_block", el.deepseekV4QueryBlock.value || "64"));
             args.push(line("--deepseek_v4_key_block", el.deepseekV4KeyBlock.value || "1024"));
           }
-          args.push(line("--num_runs", el.numRuns.value || "1"));
-          args.push(line("--concurrency", el.concurrency.value || "1"));
-          if (el.expertChunkSize.value) args.push(line("--expert_chunk_size", el.expertChunkSize.value));
-          if (el.maxNewTokens.value) args.push(line("--max_new_tokens", el.maxNewTokens.value));
-          if (el.noRef.value === "true") args.push(line("--no_ref"));
+          if (!replay) args.push(line("--num_runs", el.numRuns.value || "1"));
+          if (!replay) args.push(line("--concurrency", el.concurrency.value || "1"));
+          if (el.boundaryIssueMode.value === "reproducible" && Number(el.samplingTraceSteps.value) > 0) {
+            args.push(line("--sampling_trace_steps", el.samplingTraceSteps.value));
+          }
+          if (!replay && el.expertChunkSize.value) args.push(line("--expert_chunk_size", el.expertChunkSize.value));
+          if (!replay && el.maxNewTokens.value) args.push(line("--max_new_tokens", el.maxNewTokens.value));
+          if (!usingRef()) args.push(line("--no_ref"));
           if (el.frameworkReproduced.value || el.frameworkBadOutput.value.trim()) {
             args.push(line("--framework_name", "vllm-ascend"));
           }
           if (el.frameworkReproduced.value) {
             args.push(line("--framework_bad_reproduced", el.frameworkReproduced.value));
           }
-          if (el.stopOnFirstBadcase.value === "true") args.push(line("--stop_on_first_badcase"));
-          if (el.repeat4gramMax.value) args.push(line("--repeat_4gram_max", el.repeat4gramMax.value));
-          if (el.nonprintableMax.value) args.push(line("--nonprintable_max", el.nonprintableMax.value));
+          if (!replay && el.stopOnFirstBadcase.value === "true") args.push(line("--stop_on_first_badcase"));
+          if (!replay && el.repeat4gramMax.value) args.push(line("--repeat_4gram_max", el.repeat4gramMax.value));
+          if (!replay && el.nonprintableMax.value) args.push(line("--nonprintable_max", el.nonprintableMax.value));
           if (el.frameworkBadOutput.value.trim()) {
             args.push(line("--framework_bad_output", shellQuote(el.frameworkBadOutput.value, "")));
           }
@@ -1772,7 +1844,7 @@
           args.push(line("--dspark_sample", shellQuote(el.dsparkSample.value, "<DSPARK_SAMPLE_PT>")));
           args.push(line("--dspark_seed", el.dsparkSeed.value || "0"));
           args.push(line("--dspark_max_anchors", el.dsparkAnchors.value || "8"));
-        } else if (mode === "boundary" && el.boundaryIssueMode.value === "intermittent" && el.capturedLogitsJson.value.trim()) {
+        } else if (replay) {
           args.push(line("--captured_logits_json", shellQuote(el.capturedLogitsJson.value, "<CAPTURED_LOGITS_JSON>")));
           if (el.capturedRequestJson.value.trim()) {
             args.push(line("--captured_request_json", shellQuote(el.capturedRequestJson.value, "<CAPTURED_REQUEST_JSON>")));
@@ -1796,7 +1868,7 @@
           args.push(line("--prompt", shellQuote(el.prompt.value, "<PROMPT>")));
         }
 
-        if (!dspark && el.rotationMatrix.value.trim() && ["l1", "l2", "full"].indexOf(mode) !== -1) {
+        if (!dspark && el.rotationMatrix.value.trim() && ["l1", "l2", "full", "screening"].indexOf(mode) !== -1) {
           args.push(line("--rotation_matrix", shellQuote(el.rotationMatrix.value, "")));
         }
         if (!dspark && el.cacheDir.value.trim() && ["l1", "l2", "full"].indexOf(mode) !== -1) {
@@ -1825,11 +1897,12 @@
           ? recommendation.sizeInfo.value + "B（" + recommendation.sizeInfo.source + "识别）"
           : "未识别模型规模";
         recommendTitle.textContent = (modelLabels[type] || type) + " · 推荐 " + recommendation.cards + " 卡";
+        applyRecommendation.hidden = mode === "boundary";
         applyRecommendation.textContent = "应用推荐 " + recommendation.cards + " 卡";
         if (mode === "boundary") {
           recommendReason.textContent = el.boundaryIssueMode.value === "intermittent"
             ? "偶现模式只 replay 一份 vLLM captured logits JSON；Transformers 直接复用 input_ids，在相同 positions 对比 sampler 前 logits。"
-            : "Quant-only Boundary 会把量化模型放到全部可见 NPU；同一 prompt 按 batch=" + (el.concurrency.value || "1") + " 运行，总计 " + (el.numRuns.value || "1") + " 条并保存逐次结果。";
+            : (usingRef() ? "Ref 与 Quant 分次使用可见 NPU。" : "Quant 使用全部可见 NPU。") + "同一输入按 batch=" + (el.concurrency.value || "1") + " 运行，总计 " + (el.numRuns.value || "1") + " 条并保存逐次结果。";
         } else if (mode === "l2") {
           recommendReason.textContent = "L2 只加载目标层并读取 L1 hidden-state cache；ref/quant 各使用一张卡，不使用 grouped_dual 或 layers_per_shard。";
         } else if (dspark) {
@@ -1842,16 +1915,38 @@
         var validation = validateParameters(type, compare, mode, recommendation);
         renderStatus(type, compare, mode, validation, recommendation);
         if (validation.errors.length) {
-          output.textContent = "# 参数预检未通过\n" + validation.errors.map(function (item, index) {
-            return "# " + (index + 1) + ". " + item.message;
-          }).join("\n");
+          // Incomplete forms have a non-executable preview. Keep any unsafe
+          // or malformed input out of the command before preflight passes.
+          var missingModels = validation.errors.every(function (item) {
+            return ["refModel","quantModel"].includes(item.field) && !el[item.field].value.trim();
+          });
+          var draft = missingModels
+            ? commands.slice(0,10).join("\n").split("\n").slice(0,10)
+            : ["参数预检未通过"].concat(validation.errors.map(function (item) {return item.message;}));
+          renderCommand(draft.map(function (line) {return "# " + line;}), mode, false);
           return;
         }
-        output.textContent = commands.join("\n");
+        renderCommand(commands, mode, true);
       }
 
       function applyPreset(name) {
-        if (name === "qwen36") {
+        presets.open = false;
+        if (name === "iquest") {
+          el.mode.value = "l1";
+          el.modelType.value = "iquest_q1";
+          el.modelSizeB.value = "";
+          el.visibleDevices.value = "0,1,2,3,4,5,6,7";
+          el.layersPerShard.value = "2";
+          el.cacheTopK.value = "5";
+        } else if (fullPrefixModel(name)) {
+          el.mode.value = "l1";
+          el.modelType.value = name;
+          el.modelSizeB.value = "";
+          var count = name === "deepseek_v41" ? 16 : 8;
+          el.visibleDevices.value = Array.from({length: count}, function (_, i) { return i; }).join(",");
+          el.layersPerShard.value = "2";
+          el.cacheTopK.value = "5";
+        } else if (name === "qwen36") {
           el.mode.value = "l1";
           el.modelType.value = "qwen3_6_moe";
           el.modelSizeB.value = "35";
@@ -1893,7 +1988,9 @@
         buildCommand();
       }
 
-      document.querySelectorAll("input, select, textarea").forEach(function (node) {
+      ids.forEach(function (id) {
+        var node = el[id];
+        node.addEventListener("blur", function () { node.dataset.touched = "true"; });
         node.addEventListener("input", buildCommand);
         node.addEventListener("change", buildCommand);
       });
@@ -1923,27 +2020,35 @@
         buildCommand();
       });
 
-      copyCommand.addEventListener("click", function () {
-        var button = this;
+      async function copyPreview() {
+        if (copyCommand.disabled) return;
         var text = output.textContent;
-        var done = function () {
-          button.textContent = "已复制";
-          window.setTimeout(function () { button.textContent = "复制命令"; }, 1500);
-        };
+        var copied = false;
         if (navigator.clipboard && window.isSecureContext) {
-          navigator.clipboard.writeText(text).then(done);
-        } else {
+          try {
+            await navigator.clipboard.writeText(text);
+            copied = true;
+          } catch (_) { /* HTTP and some browser policies require legacy copy. */ }
+        }
+        if (!copied) {
           var area = document.createElement("textarea");
           area.value = text;
-          area.style.position = "fixed";
-          area.style.opacity = "0";
-          document.body.appendChild(area);
+          area.style.cssText = "position:fixed;opacity:0";
+          (dialog.open ? dialog : document.body).appendChild(area);
           area.select();
-          document.execCommand("copy");
+          try { copied = document.execCommand("copy"); } catch (_) { /* manual fallback */ }
           area.remove();
-          done();
         }
-      });
+        if (text !== output.textContent) return;
+        if (!copied) {
+          var selection = window.getSelection();
+          selection.selectAllChildren(dialog.open ? document.getElementById("dialogOutput") : output);
+        }
+        updateCopyButtons(copied ? "已复制" : "请手动复制");
+        copyTimer = setTimeout(function () { updateCopyButtons("复制命令"); }, 1800);
+      }
+      copyCommand.addEventListener("click", copyPreview);
+      dialogCopy.addEventListener("click", copyPreview);
 
       var search = document.getElementById("paramSearch");
       var rows = Array.prototype.slice.call(document.querySelectorAll("#paramRows tr"));

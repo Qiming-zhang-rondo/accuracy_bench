@@ -51,7 +51,7 @@ from accuracy_checker.cache import (
     model_hash,
     prompt_hash,
 )
-from accuracy_checker.model_structure import get_text_config, is_kimi_k3_layer
+from accuracy_checker.model_structure import get_text_config, is_iquest_q1_layer, is_kimi_k3_layer
 
 
 # 多旋转矩阵支持 (GLM-5 DSA QuaRot)
@@ -161,7 +161,7 @@ _ROTBERR_SKIP_SUBGRAPHS = {
     'self_attn.indexer',
     'self_attn.indexer.wq_b', 'self_attn.indexer.wk',
     'self_attn.indexer.weights_proj', 'self_attn.indexer.k_norm',
-    'mlp.experts',
+    'mlp.experts', 'mlp.router',
 }
 
 # SelfRotErr: ref 输入来源
@@ -453,8 +453,7 @@ def _try_cache_match(
     matches = glob.glob(base + pattern)
     if matches:
         if len(matches) > 1:
-            logger.info(f"  [CACHE] Multiple matches (exact) for L{target_layer} {side}, "
-                  f"using first: {os.path.basename(matches[0])}")
+            raise ValueError(f"Ambiguous L1 caches for L{target_layer} {side}: {len(matches)} matches")
         return torch.load(matches[0], weights_only=True, map_location=device)
 
     # Strategy 2: compatibility with one legacy cache whose prompt identity
@@ -574,7 +573,7 @@ def _classify_subgraph_quant_type(
     for key, val in quant_desc.items():
         if not key.startswith(prefix):
             continue
-        if not key.endswith(".weight"):
+        if not key.endswith((".weight", ".routed_experts.w13_weight", ".routed_experts.w2_weight")):
             continue
         # Skip scale/offset/quant_bias sub-keys
         op_path = key[len(prefix):]
@@ -667,6 +666,8 @@ def _capture_subgraph_outputs(
         def hook(mod, inp, out):
             t = out[0] if isinstance(out, tuple) else out
             store[name] = t.detach()
+            if name == "mlp.router" and is_iquest_q1_layer(layer):
+                store[f"{name}.__indices"] = t.float().softmax(-1).topk(layer.mlp.top_k).indices
             if (
                 name.endswith(".gate") and isinstance(out, tuple)
                 and len(out) >= 3 and isinstance(out[2], torch.Tensor)
@@ -734,6 +735,12 @@ def detect_model_type(layer: torch.nn.Module) -> str:
 
     通用 MoE (如 Qwen3MoE) 挂在 layer.moe / layer.block_sparse_moe 下.
     """
+    if type(layer).__name__ == "DeepseekV41DecoderLayer":
+        return "deepseek_v41"
+    if type(layer).__name__ == "KimiK31DecoderLayer":
+        return "kimi_k31"
+    if is_iquest_q1_layer(layer):
+        return 'iquest_q1'
     if is_kimi_k3_layer(layer):
         return 'kimi_k3'
     from .qwen4_exp import is_qwen4_layer
@@ -931,6 +938,14 @@ def _get_qwen4_subgraph_names(layer: torch.nn.Module, mla_fine: bool) -> List[st
     return names
 
 
+def _get_iquest_subgraph_names(layer: torch.nn.Module, mla_fine: bool) -> List[str]:
+    # The first decoder has a dense SwiGLU. Subsequent routers and the
+    # weighted, aggregated expert output are both callable boundaries.
+    if hasattr(layer.mlp, "router"):
+        return ["self_attn", "mlp.router", "mlp.experts"]
+    return ["self_attn", "mlp"]
+
+
 def _get_kimi_k3_subgraph_names(layer: torch.nn.Module, mla_fine: bool) -> List[str]:
     """Subgraphs for Kimi K3 KDA/MLA + Stable LatentMoE + AttnRes."""
     names = ['self_attn']
@@ -1001,6 +1016,23 @@ def _get_glm_mla_subgraph_names(layer: torch.nn.Module, mla_fine: bool) -> List[
     return names
 
 
+def _get_v41_subgraphs(layer, mla_fine):
+    names = _get_deepseek_v4_subgraph_names(layer, mla_fine)
+    if getattr(layer, "engram", None) is not None:
+        names.insert(0, "engram")
+    if mla_fine and getattr(layer.self_attn, "indexer", None) is not None:
+        names.append("self_attn.indexer")
+    names.append("mlp")  # Includes the exact streamed experts and shared FFN.
+    return names
+
+
+def _get_k31_subgraphs(layer, mla_fine):
+    names = _get_kimi_k3_subgraph_names(layer, mla_fine)
+    # Streamed experts never call the ModuleList placeholder. The aggregate
+    # and latent up-projection are real patch boundaries.
+    return [n for n in names if n != "block_sparse_moe.experts"]
+
+
 # Dispatch table for model-type → subgraph name generator.
 # Each helper takes (layer, mla_fine) and returns the list of subgraph names.
 _SUBGRAPH_NAME_DISPATCH = {
@@ -1009,10 +1041,13 @@ _SUBGRAPH_NAME_DISPATCH = {
     'qwen3_8_flash_next': _get_qwen4_subgraph_names,
     'glm_moe_dsa': _get_glm_moe_dsa_subgraph_names,
     'deepseek_v4': _get_deepseek_v4_subgraph_names,
+    'deepseek_v41': _get_v41_subgraphs,
+    'kimi_k31': _get_k31_subgraphs,
     'qwen3_5_moe': _get_qwen3_5_moe_subgraph_names,
     'qwen3_6': _get_qwen3_5_moe_subgraph_names,
     'qwen3_6_moe': _get_qwen3_5_moe_subgraph_names,
     'kimi_k3': _get_kimi_k3_subgraph_names,
+    'iquest_q1': _get_iquest_subgraph_names,
     'moe': _get_generic_moe_subgraph_names,
     'glm_mla': _get_glm_mla_subgraph_names,
 }
@@ -1251,7 +1286,7 @@ def _compute_flip_rates(subgraph_names, ref_sub, quant_sub):
             indexer_flip_rate = _compute_topk_flip_rate(ref_indexer_out, quant_indexer_out)
 
     gate_name = next(
-        (name for name in ('mlp.gate', 'moe.gate',
+        (name for name in ('mlp.gate', 'mlp.router', 'moe.gate',
                            'block_sparse_moe.gate')
          if name in subgraph_names),
         None,
@@ -1691,6 +1726,31 @@ def diagnose_layer(
 
 # 多层批量诊断 (从 V1 L1 cache 加载 hidden_states)
 
+def _resolve_l2_activation_config(cache, requested, quant_type, backend, group_size, dtype, device):
+    """Resolve replay settings from the exact cached layer input when available."""
+    saved = cache.get("replay_config") if isinstance(cache, dict) else None
+    if saved is None:
+        if requested is None:
+            raise ValueError("L1 cache has no activation-QDQ metadata; specify --l2_activation_quant on/off based on the L1 run")
+        logger.warning("[L2] Legacy L1 cache has no activation-QDQ metadata; replay settings cannot be verified")
+        return bool(requested), quant_type, backend, group_size
+    enabled = bool(saved["activation_quant"])
+    if requested is not None and requested != enabled:
+        raise ValueError("L1 cache activation QDQ does not match the requested L2 setting")
+    if saved.get("dtype") != str(dtype):
+        raise ValueError(f"L1/L2 dtype mismatch: {saved.get('dtype')} vs {dtype}")
+    if not enabled:
+        return False, quant_type, backend, group_size
+    saved_type = saved["activation_quant_type"]
+    saved_backend = saved["activation_quant_backend"]
+    saved_group = saved["activation_quant_group_size"]
+    if requested and (quant_type, backend, group_size) != (saved_type, saved_backend, saved_group):
+        raise ValueError("L1/L2 activation QDQ settings differ")
+    if saved_backend == "auto" and saved["device_type"] != str(device).split(":", 1)[0]:
+        raise ValueError("L1/L2 automatic activation QDQ backend differs between device types")
+    return True, saved_type, saved_backend, saved_group
+
+
 def diagnose_layers(
     ref_model_path: str,
     quant_model_path: str,
@@ -1702,6 +1762,11 @@ def diagnose_layers(
     model_type: str = "auto",
     mla_fine: bool = True,
     rotation_matrix: str = None,
+    dtype: torch.dtype = torch.bfloat16,
+    activation_quant: Optional[bool] = None,
+    activation_quant_type: str = "AUTO",
+    activation_quant_backend: str = "auto",
+    activation_quant_group_size: int = 128,
 ) -> List[Dict[str, Any]]:
     """对多个候选层批量跑 subgraph 诊断.
 
@@ -1744,7 +1809,7 @@ def diagnose_layers(
 
     provider = ReplayProvider(
         ref_model_path, quant_model_path,
-        dtype=torch.bfloat16, verbose=True,
+        dtype=dtype, verbose=True,
     )
 
     try:
@@ -1793,6 +1858,25 @@ def diagnose_layers(
                       f"Run V1 L1 with --cache_top_k or --auto_cache_bad_layer first.")
                 continue
 
+            ref_ids = ref_cache.get("input_ids") if isinstance(ref_cache, dict) else None
+            quant_ids = quant_cache.get("input_ids") if isinstance(quant_cache, dict) else None
+            if ref_ids is not None and quant_ids is not None:
+                if not torch.equal(ref_ids.cpu(), quant_ids.cpu()):
+                    raise ValueError(f"L{layer_idx} L1 ref/quant cached input_ids differ")
+            else:
+                logger.warning("[L2] L1 cache input_ids missing; ref/quant token identity cannot be verified")
+            ref_run = ref_cache.get("run_id") if isinstance(ref_cache, dict) else None
+            quant_run = quant_cache.get("run_id") if isinstance(quant_cache, dict) else None
+            if ref_run and quant_run and ref_run != quant_run:
+                raise ValueError(f"L{layer_idx} L1 ref/quant caches belong to different runs")
+            if not ref_run or not quant_run:
+                logger.warning("[L2] Legacy L1 cache lacks run identity; ref/quant run pairing cannot be verified")
+
+            activation_config = _resolve_l2_activation_config(
+                quant_cache, activation_quant, activation_quant_type,
+                activation_quant_backend, activation_quant_group_size, dtype, quant_device,
+            )
+
             # Validate hidden_size matches the model config
             # ForConditionalGeneration (如 Qwen3.6): hidden_size 在 text_config 里
             config = get_text_config(provider.ref_model.config)
@@ -1819,12 +1903,32 @@ def diagnose_layers(
                 ref_layer_state_override=ref_layer_state,
                 quant_layer_state_override=quant_layer_state,
                 input_ids_override=cached_input_ids,
+                stream_iquest_experts=bool(activation_config[0]) and is_iquest_q1_layer(provider.quant_layers[layer_idx]),
             )
 
-            r = diagnose_layer(handle, model_type=model_type, mla_fine=mla_fine, R=R, rot_mats=rot_mats, quant_desc=quant_desc, model_config=model_config)
-            all_results.append(r)
-
-            handle.cleanup()
+            cleanup_activation = None
+            try:
+                if activation_config[0]:
+                    cleanup_activation = provider.install_activation_quant(
+                        layer_idx, ref_device, quant_device, *activation_config[1:]
+                    )
+                r = diagnose_layer(handle, model_type=model_type, mla_fine=mla_fine, R=R, rot_mats=rot_mats, quant_desc=quant_desc, model_config=model_config)
+                r['activation_replay'] = {
+                    'enabled': activation_config[0],
+                    'type': activation_config[1],
+                    'backend': activation_config[2],
+                    'group_size': activation_config[3],
+                }
+                if ref_ids is not None and quant_ids is not None:
+                    from .model_evidence import input_evidence
+                    r["input_evidence"] = input_evidence(ref_ids.cpu(), "l1_cache")
+                if ref_run and ref_run == quant_run:
+                    r["cache_run_id"] = ref_run
+                all_results.append(r)
+            finally:
+                if cleanup_activation is not None:
+                    cleanup_activation()
+                handle.cleanup()
 
         return all_results
     finally:

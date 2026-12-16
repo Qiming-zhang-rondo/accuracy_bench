@@ -52,6 +52,7 @@ _SCALE_SUFFIXES = (
 )
 # 量化主体权重后缀
 _WEIGHT_SUFFIX = ".weight"
+_IQUEST_EXPERT_SCALES = (".routed_experts.w13_weight_scale", ".routed_experts.w2_weight_scale")
 # 关键参数名片段 (head / norm / embed)
 _CRITICAL_KEY_HINTS = ("lm_head", "embed_tokens", "norm.weight")
 # 抽样上限
@@ -194,16 +195,34 @@ def _load_quant_desc(model_path: str) -> dict:
 # 各项子检查 (均返回 CheckItem / List[CheckItem])
 # ============================================================================
 
-def _check_key_completeness(ref_path, quant_path, ref_keys, quant_keys) -> CheckItem:
+def _check_key_completeness(ref_path, quant_path, ref_keys, quant_keys, *, model_type=None) -> CheckItem:
     """ref 与 quant 权重 key 集合对比 (缺失/多余)。"""
     name = "weight_key_completeness"
     ref_set, quant_set = set(ref_keys), set(quant_keys)
+    if model_type == "iquest_q1":
+        # msModelSlim stacks the same gate/up and down tensors using deployment names.
+        for native, fused in (("fc", "w13_weight"), ("proj", "w2_weight")):
+            suffix = ".mlp.experts." + native
+            for key in ref_set:
+                if not key.endswith(suffix):
+                    continue
+                exported = key.rsplit(".", 1)[0] + ".routed_experts." + fused
+                if exported in quant_set and key not in quant_set:
+                    quant_set.remove(exported)
+                    quant_set.add(key)
+                    for aux in ("_scale", "_offset"):
+                        if exported + aux in quant_set:
+                            quant_set.remove(exported + aux)
+                            quant_set.add(key + ".weight" + aux)
     # 量化后主体权重 key 应基本一致 (quant 额外有 scale/offset; 可能缺 lm_head 因 tied)
     missing = ref_set - quant_set
     extra = quant_set - ref_set
     # 过滤掉预期内的差异: quant 多出的全是 scale/offset 后缀 (正常); ref 有 lm_head 但
     # quant 因 weight tying 缺省 (embed_tokens 共享) 不算致命
     expected_extra = {k for k in extra if k.endswith(_SCALE_SUFFIXES)}
+    if model_type == "iquest_q1":
+        # Some msModelSlim exports include a static V scale for deployed FA3.
+        expected_extra.update(k for k in extra if k.endswith((".self_attn.fa_v.scale", ".self_attn.fa_v.offset")))
     unexpected_extra = extra - expected_extra
     # 缺失: 若是 lm_head 且 quant 有 embed_tokens -> tied, 视为可选缺失 (WARN 而非 FAIL)
     tied_candidates = {k for k in missing if "lm_head" in k and any("embed_tokens" in q for q in quant_set)}
@@ -225,10 +244,13 @@ def _check_key_completeness(ref_path, quant_path, ref_keys, quant_keys) -> Check
                      evidence=f"n_keys={len(ref_set)}")
 
 
-def _check_scale_offset(quant_path, quant_keys, weight_map, max_samples) -> CheckItem:
+def _check_scale_offset(quant_path, quant_keys, weight_map, max_samples, *, model_type=None) -> CheckItem:
     """quant 权重的 scale/offset: 无 NaN/Inf + shape 与 base weight 广播兼容。"""
     name = "scale_offset_legality"
-    scale_keys = [k for k in quant_keys if k.endswith(_SCALE_SUFFIXES)]
+    suffixes = _SCALE_SUFFIXES
+    if model_type == "iquest_q1":
+        suffixes += _IQUEST_EXPERT_SCALES
+    scale_keys = [k for k in quant_keys if k.endswith(suffixes)]
     if not scale_keys:
         return CheckItem(name, CHECK_PASS,
                          "no scale/offset keys present (非 msmodelslim/compressed-tensors 量化模型)",
@@ -240,6 +262,28 @@ def _check_scale_offset(quant_path, quant_keys, weight_map, max_samples) -> Chec
     bad_evidence = []
     for sk in sample:
         shard = weight_map.get(sk, "")
+        if sk.endswith(_IQUEST_EXPERT_SCALES):
+            # Sample one expert's scales, without mapping the full weight into RAM.
+            from safetensors import SafetensorError, safe_open
+            single = _single_shard_file(quant_path)
+            base = sk.removesuffix("_scale")
+            try:
+                with safe_open(os.path.join(quant_path, shard or single), framework="pt") as f:
+                    scales = f.get_slice(sk)
+                    shape = scales.get_shape()
+                    t = scales[0]
+                with safe_open(os.path.join(quant_path, weight_map.get(base) or single), framework="pt") as f:
+                    weight_shape = f.get_slice(base).get_shape()
+                if len(weight_shape) != 3 or not shape or shape[0] != weight_shape[0]:
+                    raise ValueError("expert dimension differs")
+                if not torch.isfinite(t.float()).all():
+                    raise ValueError("nonfinite scale")
+                n_checked += 1
+            except (SafetensorError, ValueError, KeyError, IndexError, OSError, TypeError, RuntimeError) as exc:
+                n_bad += 1
+                n_checked += 1
+                bad_evidence.append(f"{sk}: {exc}")
+            continue
         t = _read_tensor(quant_path, shard, sk)
         if t is None:
             continue
@@ -270,7 +314,7 @@ def _check_scale_offset(quant_path, quant_keys, weight_map, max_samples) -> Chec
         return CheckItem(name, CHECK_SKIP, "no scale/offset tensors readable",
                          evidence=f"sampled={len(sample)} readable=0")
     if n_bad:
-        return CheckItem(name, CHECK_FAIL, f"{n_bad}/{n_checked} scale/offset have NaN/Inf",
+        return CheckItem(name, CHECK_FAIL, f"{n_bad}/{n_checked} invalid scale/offset tensors",
                          evidence="; ".join(bad_evidence[:10]))
     if n_shape_mismatch:
         return CheckItem(name, CHECK_WARN, f"{n_shape_mismatch}/{n_checked} scale shape suspects mismatch",
@@ -283,9 +327,12 @@ def _check_scale_offset(quant_path, quant_keys, weight_map, max_samples) -> Chec
 def _check_quant_config_consistency(quant_path, quant_keys) -> CheckItem:
     """量化配置 (quant_model_description.json / config.quantization_config) 与实际权重后缀一致。"""
     name = "quantization_config_consistency"
-    has_scales = any(k.endswith(_SCALE_SUFFIXES) for k in quant_keys)
     desc = _load_quant_desc(quant_path)
     config = _load_config(quant_path)
+    suffixes = _SCALE_SUFFIXES
+    if config.get("model_type") == "iquest_q1":
+        suffixes += _IQUEST_EXPERT_SCALES
+    has_scales = any(k.endswith(suffixes) for k in quant_keys)
     # 描述里的量化类型分布
     declared_types = {}
     if desc:
@@ -513,10 +560,12 @@ def run_l0_sanity(
     quant_config = _load_config(quant_model_path)
 
     # ---- 1. key 完整性 ----
-    checks.append(_check_key_completeness(ref_model_path, quant_model_path, ref_keys, quant_keys))
+    checks.append(_check_key_completeness(ref_model_path, quant_model_path, ref_keys, quant_keys,
+                                          model_type=quant_config.get("model_type")))
 
     # ---- 2. scale/offset 合法性 ----
-    checks.append(_check_scale_offset(quant_model_path, quant_keys, quant_wm, max_scale_samples))
+    checks.append(_check_scale_offset(quant_model_path, quant_keys, quant_wm, max_scale_samples,
+                                      model_type=quant_config.get("model_type")))
 
     # ---- 3. 量化配置一致性 ----
     checks.append(_check_quant_config_consistency(quant_model_path, quant_keys))

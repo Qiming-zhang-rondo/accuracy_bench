@@ -101,6 +101,7 @@ class L1LayerData:
     drop_percent: Optional[float] = None      # delta_cos * 100
     is_first_divergence: bool = False          # 该层 == L1 first_bad_block (delta 检测)
     is_max_error: bool = False                # 该层 cos_sim 最低 (相对误差最大)
+    activation_profile: Optional[Dict[str, Any]] = None  # 原生空间的逐测点统计
 
 
 @dataclass
@@ -213,6 +214,9 @@ class ReportData:
     inference_compare: Optional[InferenceCompareData] = None
     run_status: str = PARTIAL               # 默认部分跑通，assemble 时细化
     run_mode: str = ""                     # l1 / l2 / boundary / full
+    sampling_traces: List[Dict[str, Any]] = field(default_factory=list)
+    sampling_trace_count: int = 0           # 所有已记录的运行数，含未内嵌的运行
+    model_evidence: Dict[str, Any] = field(default_factory=dict)  # checkpoint + actual input provenance
 
     # ---- 序列化 ----
     def to_dict(self) -> Dict[str, Any]:
@@ -236,6 +240,9 @@ class ReportData:
             overview=ov, l1_layers=l1, l2_results=l2,
             logits=logits, inference_compare=inference_compare, run_status=status,
             run_mode=str(d.get("run_mode") or ""),
+            sampling_traces=list(d.get("sampling_traces") or []),
+            sampling_trace_count=int(d.get("sampling_trace_count") or 0),
+            model_evidence=d.get("model_evidence") if isinstance(d.get("model_evidence"), dict) else {},
         )
 
 
@@ -296,6 +303,7 @@ def _build_l1_layer(d: Dict[str, Any]) -> L1LayerData:
         drop_percent=d.get("drop_percent"),
         is_first_divergence=bool(d.get("is_first_divergence", False)),
         is_max_error=bool(d.get("is_max_error", False)),
+        activation_profile=d.get("activation_profile"),
     )
 
 
@@ -387,6 +395,14 @@ def _build_inference_compare(d: Optional[Dict[str, Any]]) -> Optional[InferenceC
         exact_match=bool(d.get("exact_match", False)),
         first_divergence_pos=d.get("first_divergence_pos"),
         max_new_tokens=int(d.get("max_new_tokens", 0)),
+        ref_garbled=bool(d.get("ref_garbled", False)),
+        quant_garbled=bool(d.get("quant_garbled", False)),
+        ref_repeat=bool(d.get("ref_repeat", False)),
+        quant_repeat=bool(d.get("quant_repeat", False)),
+        logits_cos_sim=d.get("logits_cos_sim"),
+        logits_kl=d.get("logits_kl"),
+        topk_overlap=d.get("topk_overlap"),
+        logits_nan_inf=bool(d.get("logits_nan_inf", False)),
     )
 
 

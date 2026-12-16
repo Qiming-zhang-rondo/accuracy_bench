@@ -12,6 +12,7 @@ L1: 逐block对比
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import nullcontext
 import torch
 import torch.nn as nn
 from torch import Tensor
@@ -25,9 +26,12 @@ from .model_structure import (
     get_layer_state_kwarg,
     get_moe_module,
     has_indexed_routed_experts,
+    is_iquest_q1_layer,
     is_kimi_k3_layer,
+    validate_iquest_pair_configs,
 )
 from .report_schema import LogitsData
+from .text_adapters import K31, V41, text_adapter, validate_pair
 from .token_display import token_display_text
 import logging
 
@@ -389,6 +393,8 @@ class ShardedBlockComparator:
         self.bad_layer_threshold = bad_layer_threshold
         self.cache_top_k = cache_top_k
         self._cache_entries_this_run = {}
+        import uuid
+        self._cache_run_id = uuid.uuid4().hex
         self.quant_method = quant_method
         self.l1_target_layers = l1_target_layers  # [5,6,7] 等
         self.compare_mode = compare_mode
@@ -465,6 +471,9 @@ class ShardedBlockComparator:
         with open(config_path, 'r') as f:
             config = json.load(f)
         self._model_config = config
+        if text_adapter(config):
+            with open(os.path.join(self.quant_model_path, "config.json"), encoding="utf-8") as f:
+                validate_pair(config, json.load(f))
         from .qwen4_exp import is_qwen4, validate_ple_pair_configs
         if is_qwen4(config):
             with open(os.path.join(self.quant_model_path, "config.json")) as handle:
@@ -689,6 +698,10 @@ class ShardedBlockComparator:
             streaming_experts=streaming_experts,
         )
         quant_seconds = time.perf_counter() - quant_started
+        validate_iquest_pair_configs(ref_model.config, quant_model.config)
+        if (getattr(quant_model.config, "model_type", None) == "iquest_q1"
+                and self.activation_quant and self.compare_mode != "grouped_dual"):
+            raise ValueError("IQuest-Q1 expert activation QDQ requires --compare_mode grouped_dual")
         ref_lazy_meta = bool(getattr(ref_model, "_acc_bench_lazy_meta", False))
         quant_lazy_meta = bool(getattr(quant_model, "_acc_bench_lazy_meta", False))
 
@@ -790,8 +803,9 @@ class ShardedBlockComparator:
             from .qwen4_exp import expand_embedding
             ref_hidden = expand_embedding(ref_model, ref_hidden)
             quant_hidden = expand_embedding(quant_model, quant_hidden)
-            if str(self._model_config.get("model_type", "")).lower() == "deepseek_v4":
-                hc_mult = int(self._model_config.get("hc_mult", 4))
+            if (self._model_config.get("model_type") == "deepseek_v4"
+                    or text_adapter(self._model_config) == V41):
+                hc_mult = int((self._model_config.get("text_config") or self._model_config).get("hc_mult", 4))
                 ref_hidden = ref_hidden.unsqueeze(2).expand(
                     -1, -1, hc_mult, -1).contiguous()
                 quant_hidden = quant_hidden.unsqueeze(2).expand(
@@ -838,11 +852,21 @@ class ShardedBlockComparator:
         p1 = l2_save_cache(self.ref_model_path, self._prompt_text,
                            seqlen, layer_idx, "ref", self.quant_method, ref_input,
                            layer_state=ref_layer_state,
-                           input_ids=getattr(self, "_input_ids", None))
+                           input_ids=getattr(self, "_input_ids", None),
+                           run_id=self._cache_run_id)
         p2 = l2_save_cache(self.quant_model_path, self._prompt_text,
                            seqlen, layer_idx, "quant", self.quant_method, quant_input,
                            layer_state=quant_layer_state,
-                           input_ids=getattr(self, "_input_ids", None))
+                           input_ids=getattr(self, "_input_ids", None),
+                           run_id=self._cache_run_id,
+                           replay_config={
+                               "activation_quant": bool(self.activation_quant),
+                               "activation_quant_type": self.activation_quant_type,
+                               "activation_quant_backend": self.activation_quant_backend,
+                               "activation_quant_group_size": self.activation_quant_group_size,
+                               "device_type": str(self.actual_quant_device).split(":", 1)[0],
+                               "dtype": str(self.dtype),
+                           })
         self._cache_entries_this_run[layer_idx] = (p1, p2)
         del ref_input, quant_input
 
@@ -1078,6 +1102,11 @@ class ShardedBlockComparator:
         if is_qwen4(getattr(model, "config", None)):
             mixer = cls._get_hc_head(model)
             return mixer(hidden_states.to(next(mixer.parameters()).device))
+        adapter = text_adapter(getattr(model, "config", None))
+        if adapter == V41:
+            return model.model.hc_head(hidden_states)
+        if adapter == K31:
+            return model.language_model.model.merge_output(hidden_states, model._acc_final_residual)
         if hidden_states.dim() != 4:
             return hidden_states
         hc_head = cls._get_hc_head(model)
@@ -1121,7 +1150,7 @@ class ShardedBlockComparator:
         return (
             "head.weight" in keys
             and str(getattr(getattr(model, "config", None), "model_type", "")).lower()
-            == "deepseek_v4"
+            in {"deepseek_v4", V41}
         )
 
     def _restore_tied_lm_head(self, model, weight_map, label: str, device) -> bool:
@@ -1497,10 +1526,16 @@ class ShardedBlockComparator:
             seq_len = int(ref_hidden_states.shape[1])
             start_position = max(0, seq_len - N)
             positions = list(range(start_position, start_position + N))
+            # Keep the complete, unmodified prefix even when logits used a
+            # tail window. P predicts the next token after input_ids[:P+1].
+            ids = getattr(self, "_input_ids", None)
+            if not isinstance(ids, torch.Tensor) or ids.shape != (1, seq_len):
+                ids = None
             ref_c = LogitsCollection(
                 token_positions=positions,
                 logits=ref_logits_np,
                 position_mode="prompt_prefill",
+                input_ids=ids,
             )
             quant_c = LogitsCollection(
                 token_positions=positions,
@@ -1885,6 +1920,11 @@ class ShardedBlockComparator:
                         total_elapsed,
                     )
 
+        if text_adapter(self._model_config) == K31 and self.l1_target_layers is None:
+            for model, residual in ((ref_model, ref_prev_topk), (quant_model, quant_prev_topk)):
+                if residual is None:
+                    raise RuntimeError("Kimi K3.1 final AttnRes history missing")
+                model._acc_final_residual = residual.detach().cpu()
         report = self._finalize_dual_report(
             ref_model, quant_model, ref_hidden_states, quant_hidden_states,
             all_results, ref_reader, quant_reader, layer_cos_sims, layer_inputs,
@@ -1914,7 +1954,8 @@ class ShardedBlockComparator:
                     for expert_idx in range(len(experts_mod)):
                         experts_mod[expert_idx] = nn.Identity()
                 elif experts_mod is not None:
-                    for attr_name in ['gate_up_proj', 'down_proj']:
+                    names = ('fc', 'proj') if is_iquest_q1_layer(layer) else ('gate_up_proj', 'down_proj')
+                    for attr_name in names:
                         p = getattr(experts_mod, attr_name, None)
                         if p is not None and p.dim() == 3 and p.shape[0] > 1:
                             orig_shape = tuple(p.shape)
@@ -2004,6 +2045,14 @@ class ShardedBlockComparator:
         except Exception as e:
             logger.debug(f"  [DEBUG L77] error: {e}")
 
+    def _profile_layer(self, ref_layer, quant_layer, layer_idx):
+        if not getattr(self, "activation_profile", False) or (
+            self.l1_target_layers is not None and layer_idx not in self.l1_target_layers
+        ):
+            return nullcontext()
+        from .activation_profile import capture_layer_activations
+        return capture_layer_activations(ref_layer, quant_layer, rotated=self.R is not None)
+
     def _forward_grouped_dual_layers(self, ref_hidden, quant_hidden, ref_model, quant_model,
                                        layer_start, layer_end, ref_pos_ids, quant_pos_ids,
                                        ref_pe, quant_pe, ref_prev_topk, quant_prev_topk,
@@ -2039,6 +2088,12 @@ class ShardedBlockComparator:
                 quant_layer_input = quant_hidden
                 ref_state_input = ref_prev_topk
                 quant_state_input = quant_prev_topk
+                if (text_adapter(self._model_config) == V41
+                        and (self.cache_top_k or self.auto_cache_bad_layer or self.l1_target_layers)
+                        and (self.l1_target_layers is None or layer_idx in self.l1_target_layers)):
+                    # State is mutated by the layer. Cache the state on entry for L2.
+                    ref_state_input = ref_layer.snapshot_state()
+                    quant_state_input = quant_layer.snapshot_state()
                 is_moe = self._is_moe_layer(ref_layer)
                 if layer_idx == 3 and logger.isEnabledFor(logging.DEBUG):
                     self._debug_layer3_expert0 = True
@@ -2054,10 +2109,11 @@ class ShardedBlockComparator:
                         ref_is_ct, quant_is_ct)
 
                 try:
-                    ref_hidden, quant_hidden, ref_prev_topk, quant_prev_topk = self._forward_single_dual_layer(
-                        ref_layer, quant_layer, ref_hidden, quant_hidden,
-                        ref_pos_ids, quant_pos_ids, ref_pe, quant_pe,
-                        ref_prev_topk, quant_prev_topk, executor=executor)
+                    with self._profile_layer(ref_layer, quant_layer, layer_idx) as profile:
+                        ref_hidden, quant_hidden, ref_prev_topk, quant_prev_topk = self._forward_single_dual_layer(
+                            ref_layer, quant_layer, ref_hidden, quant_hidden,
+                            ref_pos_ids, quant_pos_ids, ref_pe, quant_pe,
+                            ref_prev_topk, quant_prev_topk, executor=executor)
                 finally:
                     if is_moe:
                         ref_moe.forward = ref_orig_mlp_fwd
@@ -2076,6 +2132,7 @@ class ShardedBlockComparator:
                     ref_layer_state=ref_state_input,
                     quant_layer_state=quant_state_input,
                 )
+                result.activation_profile = profile
                 all_results.append(result)
         finally:
             if executor is not None:
@@ -2122,6 +2179,18 @@ class ShardedBlockComparator:
             if i >= len(decoder_layers):
                 continue
             layer = decoder_layers[i]
+            if text_adapter(getattr(model, "config", None)) == V41:
+                def expert_qdq(x, qtype, key):
+                    scheme = _activation_quant_for_weight(qtype, self.activation_quant_type)
+                    if scheme is None:
+                        return x
+                    return _dispatch_act_fake_quant(
+                        x, scheme, backend=self.activation_quant_backend,
+                        group_size=self.activation_quant_group_size,
+                    )
+                layer.mlp.activation_qdq = expert_qdq
+                self._v41_qdq_modules = getattr(self, "_v41_qdq_modules", [])
+                self._v41_qdq_modules.append(layer.mlp)
             layer_name = module_names.get(id(layer))
             if layer_name is None:
                 raise RuntimeError(
@@ -2196,6 +2265,9 @@ class ShardedBlockComparator:
         for h in self._activation_hooks:
             h.remove()
         self._activation_hooks.clear()
+        for module in getattr(self, "_v41_qdq_modules", []):
+            module.activation_qdq = None
+        self._v41_qdq_modules = []
 
     def _moe_forward_chunked(
         self,
@@ -2241,22 +2313,28 @@ class ShardedBlockComparator:
             out = mlp(hidden_states)
             return out[0] if isinstance(out, tuple) else out
 
-        router_logits, precomputed_scores, precomputed_indices = self._resolve_gate_output(
-            gate, hidden_states, input_ids=input_ids)
-        num_experts_per_tok = self._resolve_num_experts_per_tok(mlp, gate)
-
-        # ---- MoE router scoring ----
-        topk_scores, topk_indices, routed_scaling_factor = self._compute_moe_topk_routing(
-            mlp, gate, router_logits, precomputed_scores, precomputed_indices, num_experts_per_tok)
+        iquest = is_iquest_q1_layer(layer)
+        if iquest:
+            if sf_reader is None or layer_idx is None:
+                raise ValueError("IQuest-Q1 streaming requires the indexed checkpoint reader")
+            topk_scores, topk_indices = mlp.route(hidden_states)
+            num_experts_per_tok = topk_indices.shape[-1]
+            routed_scaling_factor = router_logits = None
+        else:
+            router_logits, precomputed_scores, precomputed_indices = self._resolve_gate_output(
+                gate, hidden_states, input_ids=input_ids)
+            num_experts_per_tok = self._resolve_num_experts_per_tok(mlp, gate)
+            topk_scores, topk_indices, routed_scaling_factor = self._compute_moe_topk_routing(
+                mlp, gate, router_logits, precomputed_scores, precomputed_indices, num_experts_per_tok)
 
         # ---- 2. Detect expert format & streaming mode ----
         experts_mod = mlp.experts
-        is_packed = hasattr(experts_mod, 'gate_up_proj') or hasattr(experts_mod, 'down_proj')
+        is_packed = iquest or hasattr(experts_mod, 'gate_up_proj') or hasattr(experts_mod, 'down_proj')
         is_module_list = isinstance(experts_mod, nn.ModuleList)
         use_streaming = (
             sf_reader is not None and layer_idx is not None
             and (is_packed or is_module_list)
-            and (quant_desc_str is not None or not is_quant or is_ct)
+            and (iquest or quant_desc_str is not None or not is_quant or is_ct)
         )
 
         if layer_idx == 3 and logger.isEnabledFor(logging.DEBUG):
@@ -2392,6 +2470,17 @@ class ShardedBlockComparator:
             packed = reader.get_tensor(f"{quant_name}.weight_packed")
             scale = reader.get_tensor(f"{quant_name}.weight_scale")
             if packed is not None and scale is not None:
+                if text_adapter(getattr(self, "_model_config", None)) == K31:
+                    # MXFP4: two E2M1 values per byte, one E8M0 byte per 32
+                    # input columns. Never broadcast a missing row of scales.
+                    if (packed.dtype != torch.uint8 or scale.dtype != torch.uint8
+                            or packed.ndim != 2 or packed.size(1) % 16
+                            or scale.shape != (packed.size(0), packed.size(1) // 16)):
+                        raise ValueError(
+                            f"Kimi K3.1 invalid MXFP4 group-32 {quant_name}: "
+                            f"packed={packed.dtype}/{tuple(packed.shape)}, "
+                            f"scale={scale.dtype}/{tuple(scale.shape)}"
+                        )
                 if dequant_on_target:
                     packed = packed.to(device, non_blocking=True)
                     scale = scale.to(device, non_blocking=True)
@@ -2602,8 +2691,13 @@ class ShardedBlockComparator:
         Returns:
             expert output tensor on device, 或 None
         """
-        packed_keys = self._resolve_packed_expert_keys(sf_reader, expert_prefix)
-        if packed_keys is not None:
+        iquest = type(mlp).__name__ == "IQuestQ1MoE"
+        packed_keys = None if iquest else self._resolve_packed_expert_keys(sf_reader, expert_prefix)
+        if iquest:
+            from .iquest_experts import iquest_expert_projections, load_iquest_expert
+            (_, g_type), (_, d_type) = iquest_expert_projections(sf_reader, expert_prefix, quant_desc_str)
+            u_type = g_type
+        elif packed_keys is not None:
             gate_up_key, down_key, num_experts = packed_keys
             g_type = self._streaming_quant_type(
                 quant_desc_str, gate_up_key, "FLOAT"
@@ -2654,7 +2748,13 @@ class ShardedBlockComparator:
             self._streaming_activation_logged = True
 
         # ---- gate/up/down proj: 读取压缩权重→目标设备反量化→F.linear ----
-        if packed_keys is not None:
+        if iquest:
+            gate_up_fp, down_fp = load_iquest_expert(
+                sf_reader, expert_prefix, expert_id, quant_desc_str, self.dtype,
+                device, num_experts=mlp.num_experts,
+            )
+            gate_fp, up_fp = gate_up_fp.chunk(2, dim=0)
+        elif packed_keys is not None:
             gate_up_fp = self._dequant_streaming_weight(
                 sf_reader, gate_up_key, g_type, device, is_ct=is_ct,
                 expert_id=expert_id, num_experts=num_experts,
@@ -3280,14 +3380,13 @@ class ShardedBlockComparator:
     @staticmethod
     def _sync_chunk_device(chunk_device):
         """Wait for a chunk without discarding reusable allocator blocks."""
-        if hasattr(torch, 'npu') and torch.npu.is_available():
-            torch.npu.synchronize(chunk_device)
-            if os.getenv("ACC_STREAM_EMPTY_CACHE", "0") == "1":
-                torch.npu.empty_cache()
-        elif torch.cuda.is_available():
-            torch.cuda.synchronize(chunk_device)
-            if os.getenv("ACC_STREAM_EMPTY_CACHE", "0") == "1":
-                torch.cuda.empty_cache()
+        device_type = str(chunk_device).split(":", 1)[0]
+        if device_type in ("npu", "cuda"):
+            backend = getattr(torch, device_type, None)
+            if backend is not None and backend.is_available():
+                backend.synchronize(chunk_device)
+                if os.getenv("ACC_STREAM_EMPTY_CACHE", "0") == "1":
+                    backend.empty_cache()
 
     def _finalize_moe_output(self, y, shared_output, hidden_states, layer_idx,
                               topk_scores, topk_indices, routed_scaling_factor):
@@ -3459,6 +3558,8 @@ class ShardedBlockComparator:
     def _build_single_layer_forward_kwargs(
         self, layer, hidden_states, position_ids, position_embeddings, previous_state
     ):
+        if text_adapter(getattr(self, "_model_config", None)) == V41:
+            return {"input_ids": self._input_ids.to(hidden_states.device)}
         from .qwen4_exp import is_qwen4_layer, layer_kwargs
         if is_qwen4_layer(layer):
             return layer_kwargs(layer, hidden_states, position_ids, position_embeddings,
@@ -3609,10 +3710,11 @@ class ShardedBlockComparator:
             quant_layer_input = quant_hidden
             ref_state_input = ref_prev_topk
             quant_state_input = quant_prev_topk
-            ref_hidden, quant_hidden, ref_prev_topk, quant_prev_topk = self._forward_single_dual_layer(
-                ref_layer, quant_layer, ref_hidden, quant_hidden,
-                ref_pos_ids, quant_pos_ids, ref_pe, quant_pe,
-                ref_prev_topk, quant_prev_topk)
+            with self._profile_layer(ref_layer, quant_layer, layer_idx) as profile:
+                ref_hidden, quant_hidden, ref_prev_topk, quant_prev_topk = self._forward_single_dual_layer(
+                    ref_layer, quant_layer, ref_hidden, quant_hidden,
+                    ref_pos_ids, quant_pos_ids, ref_pe, quant_pe,
+                    ref_prev_topk, quant_prev_topk)
             self._log_dual_post_forward_nan(layer_idx, ref_hidden, quant_hidden)
             is_target = (self.l1_target_layers is not None and layer_idx in self.l1_target_layers)
             if not is_target and self.l1_target_layers is not None:
@@ -3624,6 +3726,7 @@ class ShardedBlockComparator:
                 ref_layer_state=ref_state_input,
                 quant_layer_state=quant_state_input,
             )
+            result.activation_profile = profile
             all_results.append(result)
         return ref_hidden, quant_hidden, ref_prev_topk, quant_prev_topk
 
@@ -3741,6 +3844,7 @@ class ShardedBlockComparator:
         input_ids: Tensor,
         layers_per_shard: int = 8,
         cache_prompt: Optional[str] = None,
+        activation_profile: bool = False,
         **kwargs,
     ) -> 'BlockCompareReport':
         # Cache identity must describe the actual sample, not only its token
@@ -3752,6 +3856,7 @@ class ShardedBlockComparator:
             if cache_prompt is not None
             else f"{input_ids.shape[1]}_tokens"
         )
+        self.activation_profile = activation_profile
         self._input_ids = input_ids.detach().cpu()
         self._cache_entries_this_run = {}
         if self.compare_mode == "grouped_dual":

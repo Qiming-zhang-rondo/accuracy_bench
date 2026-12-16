@@ -232,7 +232,13 @@ def load_boundary_weights(model, model_path, dtype, expert_chunk_size=None):
     runner = ShardedBlockComparator(model_path, model_path, None,
         ref_device="cpu", quant_device="cpu", dtype=dtype,
         use_fake_quant=False, verbose=False, collect_full_logits=False)
-    for selection, modules in [([], [parts.embed]), ([-1], [parts.lm_head, parts.text_model.hyper_connection_mixer])] + [
+    final_modules = [
+        module for module in (
+            parts.lm_head, parts.final_norm,
+            getattr(parts.text_model, "hyper_connection_mixer", None),
+        ) if module is not None
+    ]
+    for selection, modules in [([], [parts.embed]), ([-1], final_modules)] + [
         ([i], [layer]) for i, layer in enumerate(parts.layers)
     ]:
         devices = [next(m.parameters()).device for m in modules]
@@ -243,10 +249,14 @@ def load_boundary_weights(model, model_path, dtype, expert_chunk_size=None):
         for module, device in zip(modules, devices):
             module.to(device)
     for i, layer in enumerate(parts.layers):
+        if getattr(layer.mlp, "experts", None) is None:
+            continue
         device = str(next(layer.parameters()).device)
         layer.mlp.forward = runner._make_chunked_mlp_forward(
             layer.mlp.forward, layer, [device], expert_chunk_size or 8,
             i, reader, desc, is_quant, is_ct)
-    model._acc_qwen4_expert_runner = runner
-    model._acc_qwen4_expert_reader = reader
-    logger.info("  Qwen4 Boundary: indexed ordinary weights + on-demand routed experts; PLE mmap; PP ownership unchanged")
+    if is_qwen4(model.config):
+        model._acc_qwen4_expert_runner = runner
+        model._acc_qwen4_expert_reader = reader
+    logger.info("  %s Boundary: indexed ordinary weights + on-demand routed experts on PP owners",
+                model.config.model_type)

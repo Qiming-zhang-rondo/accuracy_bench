@@ -25,6 +25,7 @@ import torch.nn as nn
 
 import logging
 
+from accuracy_checker.text_adapters import K31, V41, bind_kimi_experts, text_adapter, validate_pair
 from accuracy_checker.model_loader import (
     ShardWeightReader,
     build_weight_index,
@@ -47,7 +48,9 @@ from accuracy_checker.model_structure import (
     get_layer_state_kwarg,
     get_text_config,
     has_indexed_routed_experts,
+    is_iquest_q1_layer,
     is_kimi_k3_layer,
+    validate_iquest_pair_configs,
 )
 
 logger = logging.getLogger(__name__)
@@ -81,6 +84,8 @@ class ReplayProvider:
         from .deepseek_v4_blockwise import install_deepseek_v4_blockwise_runtime
         install_deepseek_v4_blockwise_runtime()
 
+        from .model_loader import _read_raw_model_config
+        validate_pair(_read_raw_model_config(ref_model_path), _read_raw_model_config(quant_model_path))
         # --- ref skeleton ---
         self.ref_model = create_model_skeleton(ref_model_path, dtype, verbose)
         self.ref_model.eval()
@@ -92,6 +97,7 @@ class ReplayProvider:
         _initialize_rotary_modules(self.quant_model)
         from .qwen4_exp import validate_ple_pair_configs
         validate_ple_pair_configs(self.ref_model.config, self.quant_model.config)
+        validate_iquest_pair_configs(self.ref_model.config, self.quant_model.config)
 
         # --- weight index ---
         self.ref_weight_map = build_weight_index(ref_model_path)
@@ -149,6 +155,58 @@ class ReplayProvider:
                 return normalize_quant_desc_values(json.load(f))
         return None
 
+    def install_activation_quant(self, layer_idx, ref_device, quant_device, quant_type, backend, group_size):
+        """Install the L1 activation path for a materialized IQuest layer."""
+        layer = self.quant_layers[layer_idx]
+        from .layer1_block_compare import ShardedBlockComparator
+        from .iquest_l2_activation import install_iquest_streaming_experts
+        from .model_structure import get_moe_module
+
+        if (not is_iquest_q1_layer(layer) and get_moe_module(layer)[1] is not None
+                and text_adapter(getattr(self.quant_model, "config", None)) != K31):
+            raise NotImplementedError("L2 activation QDQ for non-IQuest routed experts is not yet supported")
+
+        comparator = ShardedBlockComparator(
+            self.ref_model_path, self.quant_model_path, tokenizer=None,
+            quant_device=quant_device, dtype=self.dtype, compare_mode="grouped_dual",
+            activation_quant=True, activation_quant_type=quant_type,
+            activation_quant_backend=backend, activation_quant_group_size=group_size,
+            verbose=self.verbose,
+        )
+        comparator._quant_quant_desc = self.quant_desc
+        restores = []
+        try:
+            comparator._register_quant_activation_hooks(self.quant_model, [layer_idx])
+            if text_adapter(getattr(self.quant_model, "config", None)) == K31 and hasattr(layer, "block_sparse_moe"):
+                moe = layer.block_sparse_moe
+                prev_forward = moe.forward
+                bind_kimi_experts(comparator, layer, layer_idx, self.quant_reader, self.quant_desc,
+                                  self.is_quant, self.is_ct, quant_device, activation=True)
+                restores.append(lambda: setattr(moe, "forward", prev_forward))
+            for layer_model, reader, desc, device, is_quant, is_ct, apply_qdq in (
+                (self.ref_layers[layer_idx], self.ref_reader, self.ref_quant_desc, ref_device, self.ref_is_quant, self.ref_is_ct, False),
+                (layer, self.quant_reader, self.quant_desc, quant_device, self.is_quant, self.is_ct, True),
+            ):
+                if not is_iquest_q1_layer(layer_model) or not hasattr(layer_model.mlp, "experts"):
+                    continue
+                prefix = comparator._resolve_expert_prefix(reader, layer_idx, "mlp")
+                restores.append(install_iquest_streaming_experts(
+                    layer_model.mlp, comparator, reader, prefix, desc,
+                    device, is_quant, is_ct, apply_qdq,
+                ))
+        except Exception:
+            comparator._clear_activation_quant_hooks()
+            for restore in reversed(restores):
+                restore()
+            raise
+
+        def cleanup():
+            comparator._clear_activation_quant_hooks()
+            for restore in reversed(restores):
+                restore()
+
+        return cleanup
+
     @staticmethod
     def _quant_desc_source(quant_desc: Optional[dict]) -> str:
         if not quant_desc:
@@ -171,6 +229,7 @@ class ReplayProvider:
         ref_layer_state_override: Optional[torch.Tensor] = None,
         quant_layer_state_override: Optional[torch.Tensor] = None,
         input_ids_override: Optional[torch.Tensor] = None,
+        stream_iquest_experts: bool = False,
     ) -> "LayerReplayHandle":
         """
         获取目标层的 replay handle。
@@ -191,11 +250,15 @@ class ReplayProvider:
         if quant_device is None:
             quant_device = device
 
+        adapter = text_adapter(getattr(getattr(self, "ref_model", None), "config", None))
+        if adapter and (ref_hidden_override is None or quant_hidden_override is None
+                        or input_ids_override is None):
+            raise ValueError(f"{adapter} L2 需要相同输入的 L1 缓存及完整 token IDs")
         for side, layer in (
             ("reference", self.ref_layers[layer_idx]),
             ("quantized", self.quant_layers[layer_idx]),
         ):
-            if is_kimi_k3_layer(layer) and has_indexed_routed_experts(layer):
+            if adapter != K31 and is_kimi_k3_layer(layer) and has_indexed_routed_experts(layer):
                 raise NotImplementedError(
                     "Kimi K3 L2 replay cannot materialize the official ModuleList "
                     f"experts for the {side} layer. Run L1 with "
@@ -207,18 +270,29 @@ class ReplayProvider:
             logger.info(f"  [get_layer_handle] Layer {layer_idx}: ref={device}, quant={quant_device}")
 
         # 加载 embed_tokens 权重（两个模型各加载一次）
-        self._load_embed_tokens(
-            self.ref_model, self.ref_model_path, device,
-            self.ref_weight_map, self.ref_reader,
-            self.ref_is_quant, self.ref_is_ct,
-            self.ref_quant_desc,
-        )
-        self._load_embed_tokens(
-            self.quant_model, self.quant_model_path, quant_device,
-            self.quant_weight_map, self.quant_reader,
-            self.is_quant, self.is_ct,
-            self.quant_desc,
-        )
+        if not adapter and not (stream_iquest_experts and ref_hidden_override is not None and quant_hidden_override is not None):
+            self._load_embed_tokens(
+                self.ref_model, self.ref_model_path, device,
+                self.ref_weight_map, self.ref_reader,
+                self.ref_is_quant, self.ref_is_ct,
+                self.ref_quant_desc,
+            )
+            self._load_embed_tokens(
+                self.quant_model, self.quant_model_path, quant_device,
+                self.quant_weight_map, self.quant_reader,
+                self.is_quant, self.is_ct,
+                self.quant_desc,
+            )
+
+        if stream_iquest_experts:
+            from .layer1_block_compare import ShardedBlockComparator
+            if not is_iquest_q1_layer(self.quant_layers[layer_idx]):
+                raise NotImplementedError("streaming L2 activation replay supports IQuest-Q1 only")
+            comparator = ShardedBlockComparator(
+                self.ref_model_path, self.quant_model_path, tokenizer=None,
+                dtype=self.dtype, verbose=False,
+            )
+            comparator._materialize_and_replace_experts(self.ref_model, self.quant_model, [layer_idx])
 
         # 加载目标层权重
         self._load_layer_weights(
@@ -226,13 +300,25 @@ class ReplayProvider:
             self.ref_weight_map, self.ref_reader,
             self.ref_is_quant, self.ref_is_ct,
             self.ref_quant_desc,
+            skip_routed_experts=stream_iquest_experts,
         )
         self._load_layer_weights(
             self.quant_model, self.quant_model_path, [layer_idx], quant_device,
             self.quant_weight_map, self.quant_reader,
             self.is_quant, self.is_ct,
             self.quant_desc,
+            skip_routed_experts=stream_iquest_experts,
         )
+
+        if adapter == K31:
+            from .layer1_block_compare import ShardedBlockComparator
+            stream = ShardedBlockComparator(
+                self.ref_model_path, self.quant_model_path, tokenizer=None,
+                dtype=self.dtype, compare_mode="grouped_dual", verbose=False)
+            bind_kimi_experts(stream, self.ref_layers[layer_idx], layer_idx, self.ref_reader,
+                              self.ref_quant_desc, self.ref_is_quant, self.ref_is_ct, device)
+            bind_kimi_experts(stream, self.quant_layers[layer_idx], layer_idx, self.quant_reader,
+                              self.quant_desc, self.is_quant, self.is_ct, quant_device)
 
         # 获取 hidden_states
         if ref_hidden_override is not None and quant_hidden_override is not None:
@@ -354,6 +440,10 @@ class ReplayProvider:
     ) -> Dict[str, Any]:
         """构建位置参数和模型特定的跨层状态参数。"""
         from accuracy_checker.utils import get_rotary_emb_module
+        if text_adapter(getattr(model, "config", None)) == V41:
+            if input_ids is None or not isinstance(layer_state, dict):
+                raise ValueError("DeepSeek-V4.1 L2 requires cached input_ids and per-side cross-layer state")
+            return {"input_ids": input_ids.to(device), "v41_state": layer_state}
         rotary = get_rotary_emb_module(model)
         batch_size, seq_len = hidden.shape[:2]
         position_ids = torch.arange(seq_len, dtype=torch.long, device=device).unsqueeze(0).expand(batch_size, -1)
@@ -433,6 +523,7 @@ class ReplayProvider:
         self, model, model_path, layers, device, weight_map, reader, is_quant, is_ct,
         quant_desc,
         clear_others: bool = True,
+        skip_routed_experts: bool = False,
     ):
         """加载指定层的权重。"""
         load_layer_weights_indexed(
@@ -442,9 +533,10 @@ class ReplayProvider:
             is_quant=is_quant, is_ct=is_ct,
             quant_desc=quant_desc if is_quant else None,
             use_fake_quant=False, verbose=False,
+            skip_routed_experts=skip_routed_experts,
         )
         # 把目标层移到 device (L2需要完整前向, 不跳过3D expert)
-        move_layers_to_device(model, layers, device, clear_others=clear_others, skip_3d_experts=False)
+        move_layers_to_device(model, layers, device, clear_others=clear_others, skip_3d_experts=skip_routed_experts)
 
     def _prepare_inputs(
         self, prompt: Optional[str], device: str, quant_device: str, layer_idx: int,

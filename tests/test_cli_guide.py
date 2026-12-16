@@ -1,6 +1,8 @@
 """Standard-library checks that keep the interactive CLI guide in sync."""
 
 import ast
+import shutil
+import subprocess
 import unittest
 from html.parser import HTMLParser
 from pathlib import Path
@@ -74,6 +76,45 @@ class TestCliGuide(unittest.TestCase):
         self.assertIn('setFieldVisibility("kimiKdaField", kimiL1)', self.html)
         self.assertIn("模型目录通常不自带", self.html)
 
+    def test_text_adapters_and_capacity_hints(self):
+        self.assertIn("modelCapabilities", self.parser.ids)
+        for family in ("deepseek_v41", "kimi_k31"):
+            self.assertIn(f'data-preset="{family}"', self.html)
+            self.assertIn(f'<option value="{family}">', self.html)
+        self.assertIn('mode === "boundary" && fullPrefixModel(type)', self.html)
+        self.assertEqual(self.html.count('if (supportsTP(type) && el.prefillParallel.value === "tp")'), 2)
+        self.assertIn('setFieldVisibility("activationProfileField", l1Flow && !dspark)', self.html)
+        self.assertIn('setFieldVisibility("samplingTraceField", boundary && !replay)', self.html)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js not installed")
+    def test_inferred_versions_and_supported_modes(self):
+        helpers = self.html[self.html.index("function inferFromPath("):
+                            self.html.index("function inferredModelSizeB(")]
+        checks = """
+            const assert = require("assert").strict;
+            for (const [path, type] of [
+                ["/models/DeepSeek-V4.1-Flash-W8A8", "deepseek_v41"],
+                ["/models/DeepSeek-V4.1-1214", "deepseek_v41"],
+                ["/mnt/dsv4.1", "deepseek_v41"],
+                ["/models/deepseek_v41", "deepseek_v41"],
+                ["/mnt/Kimi-K3.1-Pro", "kimi_k31"],
+                ["/mnt/kimi_k31-W4A8", "kimi_k31"],
+                ["/mnt/K3.1", "kimi_k31"],
+                ["/mnt/Kimi-K3-128K", "kimi_k3"],
+                ["/mnt/DeepSeek-V4-Flash-0731", "deepseek_v4"],
+                ["/mnt/DeepSeek-V4.1-Flash/dspark", "dspark"]
+            ]) assert.equal(inferFromPath(path.toLowerCase()), type, path);
+            for (const family of ["deepseek_v41", "kimi_k31"]) {
+                assert(isMoe(family));
+                assert(!supportsTP(family));
+                assert(modelCapabilities(family, "boundary", false).includes("重算完整前缀"));
+                assert(modelCapabilities(family, "boundary", true).includes("不执行采样"));
+            }
+            assert(supportsTP("deepseek_v4") && supportsTP("glm_moe_dsa"));
+            assert(modelCapabilities("dspark", "l1", false).includes("不支持逐层激活诊断"));
+        """
+        subprocess.run(["node", "-e", helpers + checks], check=True)
+
     def test_preflight_blocks_invalid_commands_and_recommends_cards(self):
         for marker in (
             "validateParameters", "copyCommand.disabled",
@@ -119,9 +160,11 @@ class TestCliGuide(unittest.TestCase):
         self.assertIn('line("--no_mla_fine"', l2_block)
         for l1_only_flag in (
             "--compare_mode", "--ref_devices", "--quant_devices",
-            "--layers_per_shard", "--cache_top_k", "--activation_quant",
+            "--layers_per_shard", "--cache_top_k", 'line("--activation_quant")',
         ):
             self.assertNotIn(l1_only_flag, l2_block)
+        self.assertIn('line("--l2_activation_quant"', l2_block)
+        self.assertIn('line("--activation_quant_type"', l2_block)
         self.assertIn('line("--cache_dir"', self.html)
         self.assertIn('setFieldVisibility("l2WorkflowNote", l2Flow)', self.html)
         self.assertIn('data-preset="l2"', self.html)
@@ -174,12 +217,14 @@ class TestCliGuide(unittest.TestCase):
         self.assertIn("latest.html 左侧可切换当前与历史报告", self.html)
 
     def test_report_visual_style_matches_cli_guide(self):
-        html_source = HTML_REPORT.read_text(encoding="utf-8")
-        for marker in (
-            "--paper:#F4F1EA", "--navy:#112B3A", "--mint:#96E6C3",
-            "report-kicker", "sidebar-brand", "ACC BENCH / ALIGNMENT REPORT",
-        ):
-            self.assertIn(marker, html_source)
+        assets = HTML_REPORT.parent / "web"
+        css = (assets / "workspace.css").read_text(encoding="utf-8")
+        for marker in ("--paper:#f3f6fa", "--navy:#101c30", "--teal:#087e70"):
+            self.assertIn(marker, css)
+            self.assertIn(marker, self.html)
+        layout = (assets / "report.html").read_text(encoding="utf-8")
+        for marker in ("sidebar-brand", "Accuracy Bench", "architecture-section"):
+            self.assertIn(marker, layout)
 
 if __name__ == "__main__":
     unittest.main()
