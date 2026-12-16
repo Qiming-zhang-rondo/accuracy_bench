@@ -10,11 +10,13 @@ from __future__ import annotations
 import torch
 from torch import nn
 from torch.nn import functional as F
-from transformers import GenerationMixin, PretrainedConfig, PreTrainedModel
-from transformers.modeling_outputs import CausalLMOutputWithPast
+from transformers import PretrainedConfig, PreTrainedModel
 
 from .kimi_fla_shim import PortableFusedRMSNormGated, PortableShortConvolution
 from .kimi_kda import torch_recurrent_kda
+from .prefix_cache import (
+    PrefixCache, PrefixGenerationMixin, append_tokens, cached_logits_output, causal_topk,
+)
 
 
 class _KimiK31TextConfig(PretrainedConfig):
@@ -60,7 +62,7 @@ class KimiK31Config(PretrainedConfig):
         self.num_hidden_layers = c.num_hidden_layers
         self.hidden_size = c.hidden_size
         self.vocab_size = c.vocab_size
-        self.use_cache = c.use_cache = False
+        self.use_cache = c.use_cache = True
         for key in ("eos_token_id", "bos_token_id", "pad_token_id"):
             setattr(self, key, kwargs.get(key, getattr(c, key, None)))
 
@@ -116,24 +118,34 @@ class _DeltaAttention(nn.Module):
             self.head_dim, eps=c.rms_norm_eps, activation="sigmoid", dtype=torch.float32)
         self.o_proj = _linear(size, c.hidden_size, dtype)
 
-    def forward(self, x):
+    def forward(self, x, state=None):
         shape = (*x.shape[:2], self.num_heads, self.head_dim)
 
-        def project(proj, conv):
-            value, _ = conv(proj(x).to(conv.weight.dtype))
+        def project(proj, conv, name):
+            value, tail = conv(
+                proj(x).to(conv.weight.dtype), cache=None if state is None else state.get(name),
+                output_final_state=state is not None,
+            )
+            if state is not None:
+                state[name] = tail.detach()
             return value.to(x.dtype).reshape(shape)
 
         if self.A_log.numel() not in (self.num_heads, 128 if self.num_heads == 96 else self.num_heads):
             raise ValueError("Kimi K3.1 KDA requires one decay rate per head (optional 96→128 padding)")
-        q = project(self.q_proj, self.q_conv1d)
-        k = project(self.k_proj, self.k_conv1d)
-        v = project(self.v_proj, self.v_conv1d)
-        out, _ = torch_recurrent_kda(
+        q = project(self.q_proj, self.q_conv1d, "q_conv")
+        k = project(self.k_proj, self.k_conv1d, "k_conv")
+        v = project(self.v_proj, self.v_conv1d, "v_conv")
+        out, recurrent = torch_recurrent_kda(
             q, k, v, self.f_b_proj(self.f_a_proj(x)).reshape(shape), self.b_proj(x).float(),
+            initial_state=None if state is None else state.get("recurrent"),
+            output_final_state=state is not None,
             A_log=self.A_log[:self.num_heads], dt_bias=self.dt_bias,
             use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True,
             use_beta_sigmoid_in_kernel=True, safe_gate=True, lower_bound=self.bound,
         )
+        if state is not None:
+            # The eager recurrence accumulates in FP32, even for BF16 models.
+            state["recurrent"] = recurrent.detach()
         return self.o_proj(self.o_norm(out, self.g_proj(x).reshape(shape)).flatten(-2))
 
 
@@ -153,28 +165,35 @@ class _Indexer(nn.Module):
         self.k_norm = nn.LayerNorm(self.head_dim, eps=c.rms_norm_eps, dtype=dtype)
         self.weights_proj = _linear(c.hidden_size, self.num_heads, dtype)
 
-    def forward(self, x, q_latent):
+    def forward(self, x, q_latent, state=None):
         batch, length = x.shape[:2]
         queries = self.wq_b(q_latent).reshape(batch, length, self.num_heads, self.head_dim)
         keys = self.k_norm(self.wk(x))
+        if state is not None:
+            keys = append_tokens(state, "index_key", keys, dim=1)
+        prefix = keys.shape[1] - length
         weights = self.weights_proj(x).float() * ((self.head_dim * self.num_heads) ** -0.5)
-        keep = min(self.topk, length)
-        pos = torch.arange(length, device=x.device)
+        keep = min(self.topk, keys.shape[1])
+        pos = torch.arange(keys.shape[1], device=x.device)
+        if length == 1 and keep == keys.shape[1]:
+            # Until the prefix exceeds top-k the new token sees every key.
+            return pos.expand(batch, 1, -1)
         selected = []
         for start in range(0, length, self.query_block):
             stop = min(length, start + self.query_block)
+            limit = prefix + stop
             q = queries[:, start:stop].float().flatten(1, 2)
             w = weights[:, start:stop, :, None]
             chunks = []
-            for offset in range(0, stop, self.key_block):
-                end = min(stop, offset + self.key_block)
+            for offset in range(0, limit, self.key_block):
+                end = min(limit, offset + self.key_block)
                 dots = q @ keys[:, offset:end].float().transpose(1, 2)
                 scores = (dots.view(*w.shape[:3], -1).relu_() * w).sum(2)
                 chunks.append(scores)
             scores = torch.cat(chunks, -1)
-            scores.masked_fill_(pos[:stop] > pos[start:stop, None], -torch.inf)
-            values, ids = scores.topk(min(keep, stop), dim=-1, sorted=False)
-            ids = ids.masked_fill(values == -torch.inf, -1)
+            if length > 1:
+                scores.masked_fill_(pos[:limit] > pos[prefix + start:limit, None], -torch.inf)
+            ids = causal_topk(scores, min(keep, limit), pos[:limit])
             selected.append(F.pad(ids, (0, keep - ids.size(-1)), value=-1))
         return torch.cat(selected, dim=1)
 
@@ -200,27 +219,36 @@ class _GatedDSA(nn.Module):
         self.g_proj = _linear(c.hidden_size, self.heads * self.value_dim, dtype)
         self.o_proj = _linear(self.heads * self.value_dim, c.hidden_size, dtype)
 
-    def forward(self, x):
+    def forward(self, x, state=None):
         b, t = x.shape[:2]
         q_latent = self.q_a_layernorm(self.q_a_proj(x))
-        ids = self.indexer(x, q_latent)
+        ids = self.indexer(x, q_latent, state=state)
         q = self.q_b_proj(q_latent).view(b, t, self.heads, -1).transpose(1, 2)
         latent, tail = self.kv_a_proj_with_mqa(x).split([self.rank, self.tail], -1)
         kv = self.kv_b_proj(self.kv_a_layernorm(latent)).view(b, t, self.heads, -1)
         k, v = kv.split([self.nope, self.value_dim], -1)
         k = torch.cat((k, tail.unsqueeze(2).expand(-1, -1, self.heads, -1)), -1).transpose(1, 2)
         v = v.transpose(1, 2)
+        if state is not None:
+            # Cache projected K/V in model dtype. Re-projecting the latent
+            # prefix or absorbing kv_b_proj would change the reference path.
+            # Store adjacent B,H dimensions so batched matmul can flatten
+            # them without re-packing the history on every decode step.
+            k = append_tokens(state, "key", k, dim=2)
+            v = append_tokens(state, "value", v, dim=2)
+        prefix = k.shape[2] - t
         chunks = []
         for start in range(0, t, self.query_block):
             stop = min(start + self.query_block, t)
+            limit = prefix + stop
             targets = ids[:, start:stop]
             # Map -1 to an extra, discarded column so padding never selects key 0.
-            allow = torch.zeros((b, stop - start, stop + 1), device=x.device, dtype=torch.bool)
-            allow.scatter_(2, targets.masked_fill(targets < 0, stop), True)
-            scores = q[:, :, start:stop] @ k[:, :, :stop].transpose(2, 3)
+            allow = torch.zeros((b, stop - start, limit + 1), device=x.device, dtype=torch.bool)
+            allow.scatter_(2, targets.masked_fill(targets < 0, limit), True)
+            scores = q[:, :, start:stop] @ k[:, :, :limit].transpose(2, 3)
             scores = scores.float().mul_(q.size(-1) ** -0.5)
-            scores.masked_fill_(~allow[:, None, :, :stop], -torch.inf)
-            chunks.append(scores.softmax(-1).to(v.dtype) @ v[:, :, :stop])
+            scores.masked_fill_(~allow[:, None, :, :limit], -torch.inf)
+            chunks.append(scores.softmax(-1).to(v.dtype) @ v[:, :, :limit])
         out = torch.cat(chunks, 2).transpose(1, 2).reshape(b, t, -1)
         return self.o_proj(out * self.g_proj(x).sigmoid())
 
@@ -318,7 +346,7 @@ class KimiK31DecoderLayer(nn.Module):
         self.mlp_res_norm = _RMSNorm(c.hidden_size, c.rms_norm_eps, dtype)
         self.mlp_res_proj = _linear(c.hidden_size, 1, dtype)
 
-    def forward(self, hidden_states, block_residual=None, position_ids=None, **kwargs):
+    def forward(self, hidden_states, block_residual=None, position_ids=None, cache_state=None, **kwargs):
         x = hidden_states
         b, length, width = x.shape
         expected = (self.layer_idx + self.attn_res_block_size - 1) // self.attn_res_block_size
@@ -328,7 +356,7 @@ class KimiK31DecoderLayer(nn.Module):
             raise ValueError(f"Kimi K3.1 layer {self.layer_idx} needs {expected} previous AttnRes blocks")
         history = block_residual.to(x.device)
         mix = _mix(x, history, self.self_attention_res_proj, self.self_attention_res_norm)
-        out = self.self_attn(self.input_layernorm(mix))
+        out = self.self_attn(self.input_layernorm(mix), state=cache_state)
         if self.layer_idx % self.attn_res_block_size == 0:
             # Store the incoming *raw* partial sum. This layer starts a new block.
             history = torch.cat((history, x.reshape(b * length, 1, width)), 1)
@@ -357,16 +385,20 @@ class _Backbone(nn.Module):
         return _mix(hidden_states.to(device), block_residual.to(device),
                     self.output_attn_res_proj, self.output_attn_res_norm)
 
-    def forward(self, input_ids):
+    def forward(self, input_ids, cache=None):
         h = self.embed_tokens(input_ids.to(self.embed_tokens.weight.device))
+        # AttnRes mixes layers for each token independently. Only the current
+        # chunk's partial sums cross PP boundaries, never earlier token rows.
         blocks = None
         for layer in self.layers:
-            h, blocks = layer(h.to(layer.input_layernorm.weight.device), block_residual=blocks)
+            state = cache.layers.setdefault(layer.layer_idx, {}) if cache is not None else None
+            h, blocks = layer(h.to(layer.input_layernorm.weight.device), block_residual=blocks,
+                              cache_state=state)
         return self.norm(self.merge_output(h, blocks).to(self.norm.weight.device))
 
 
-class KimiK31ForConditionalGeneration(PreTrainedModel, GenerationMixin):
-    """Plain text replay. Cache-free generation recomputes the entire prefix."""
+class KimiK31ForConditionalGeneration(PreTrainedModel, PrefixGenerationMixin):
+    """Text replay with per-request KDA recurrence and floating-point DSA K/V."""
     config_class = KimiK31Config
     base_model_prefix = "language_model"
 
@@ -389,16 +421,15 @@ class KimiK31ForConditionalGeneration(PreTrainedModel, GenerationMixin):
     def forward(self, input_ids, attention_mask=None, position_ids=None,
                 use_cache=False, cache=None, past_key_values=None,
                 logits_to_keep=0, return_dict=True, **kwargs):
-        if use_cache or cache is not None or past_key_values is not None:
-            raise NotImplementedError("Kimi K3.1 text replay requires use_cache=False")
         if any(kwargs.get(k) is not None for k in ("pixel_values", "videos", "media", "inputs_embeds")):
             raise NotImplementedError("Kimi K3.1 accuracy checks accept text token IDs only")
-        if attention_mask is not None and (attention_mask.shape != input_ids.shape
-                                           or not torch.all(attention_mask == 1).item()):
-            raise NotImplementedError("Kimi K3.1 text replay needs unpadded input IDs")
-        hidden = self.language_model.model(input_ids)
+        cache = PrefixCache.resolve(self, input_ids, attention_mask, position_ids,
+                                    use_cache, past_key_values, cache)
+        hidden = self.language_model.model(input_ids, cache=cache)
         selected = hidden[:, -logits_to_keep:] if isinstance(logits_to_keep, int) else hidden[:, logits_to_keep]
         head = self.language_model.lm_head
         logits = head(selected.to(head.weight.device)).float().to(input_ids.device)
-        result = CausalLMOutputWithPast(logits=logits)
+        if cache is not None:
+            cache.seen_tokens += input_ids.shape[1]
+        result = cached_logits_output(logits, cache)
         return result if return_dict else result.to_tuple()

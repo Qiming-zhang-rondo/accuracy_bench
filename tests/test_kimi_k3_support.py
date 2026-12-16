@@ -234,6 +234,53 @@ def test_torch_kda_recurrence_matches_one_dimensional_delta_rule():
     assert torch.allclose(state.flatten(), torch.tensor([2.0]))
 
 
+def test_kimi_kda_cached_decode_matches_bounded_prefill():
+    """K3 passes safe_gate only to chunk_kda, and lower_bound to both APIs."""
+    from accuracy_checker.kimi_kda import torch_recurrent_kda
+
+    rng = torch.Generator().manual_seed(7)
+    tensors = [torch.randn(2, 6, 2, d, generator=rng) for d in (3, 3, 4, 3)]
+    tensors.append(torch.randn(2, 6, 2, generator=rng))
+    options = dict(
+        output_final_state=True, transpose_state_layout=True,
+        use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True,
+        use_beta_sigmoid_in_kernel=True, lower_bound=-5.0,
+        A_log=torch.tensor([0.5, -0.5]), dt_bias=torch.arange(6) * 0.1,
+    )
+    full, full_state = torch_recurrent_kda(*tensors, safe_gate=True, **options)
+    prefill, state = torch_recurrent_kda(
+        *(x[:, :3] for x in tensors), safe_gate=True, **options
+    )
+    steps = [prefill]
+    for i in range(3, 6):
+        token, state = torch_recurrent_kda(
+            *(x[:, i:i + 1] for x in tensors), initial_state=state, **options
+        )
+        steps.append(token)
+    torch.testing.assert_close(torch.cat(steps, dim=1), full)
+    torch.testing.assert_close(state, full_state)
+
+
+def test_kimi_kda_unbounded_gate_defaults_and_explicit_override():
+    from accuracy_checker.kimi_kda import torch_recurrent_kda
+
+    # beta=0 isolates the retained state. With g=A_log=0 the unbounded
+    # decay is -log(2), while lower_bound=-5 gives -2.5.
+    x = torch.ones(1, 1, 1, 1)
+
+    def retained(**kwargs):
+        out, _ = torch_recurrent_kda(
+            x, x, x, torch.zeros_like(x), torch.zeros(1, 1, 1),
+            initial_state=x, A_log=torch.zeros(1), use_gate_in_kernel=True,
+            **kwargs,
+        )
+        return out
+
+    torch.testing.assert_close(retained(), x * 0.5)
+    torch.testing.assert_close(retained(lower_bound=-5.0, safe_gate=False), x * 0.5)
+    torch.testing.assert_close(retained(lower_bound=-5.0), torch.exp(-2.5 * x))
+
+
 def test_kimi_torch_import_shim_replaces_complete_fla_surface():
     """The portable path must satisfy remote imports before model creation."""
     import sys
@@ -564,3 +611,37 @@ def test_dual_layer_forward_overlaps_both_sides_without_grad():
     assert ref_state == "ref-state"
     assert quant_state == "quant-state"
     assert grad_modes == [False, False]
+
+
+def test_k3_boundary_prepares_portable_recurrence_before_remote_code(tmp_path, monkeypatch):
+    import sys
+    from accuracy_checker import inference_check as hf
+    from accuracy_checker.kimi_fla_shim import PortableShortConvolution
+    from accuracy_checker.kimi_kda import torch_recurrent_kda
+
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "kimi_k3"}))
+    model = nn.Module()
+    model.config = SimpleNamespace(_attn_implementation="flash_attention_2")
+
+    def build(*args):
+        from fla.modules import ShortConvolution
+        from fla.ops.kda import chunk_kda, fused_recurrent_kda
+        assert ShortConvolution is PortableShortConvolution
+        assert chunk_kda is fused_recurrent_kda is torch_recurrent_kda
+        return model, True, False
+
+    def noop(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr("accuracy_checker.glm_dsa_blockwise.install_glm_dsa_blockwise_indexer", noop)
+    monkeypatch.setattr("accuracy_checker.deepseek_v4_blockwise.install_deepseek_v4_blockwise_runtime", noop)
+    monkeypatch.setattr("accuracy_checker.model_loader._initialize_rotary_modules", noop)
+    for name in ("_hf_load_tokenizer", "_hf_load_weights", "_hf_verify_model_loaded", "distribute_model"):
+        monkeypatch.setattr(hf, name, noop)
+    monkeypatch.setattr(hf, "_hf_create_skeleton", build)
+    with patch.dict(sys.modules):
+        loaded, _ = hf._load_standard_hf_backbone(
+            str(tmp_path), ["npu:0"], "bfloat16", torch.bfloat16, False, False, 8,
+            "pp", 64, 512, 64, 1024,
+        )
+    assert loaded.config._attn_implementation == "eager"

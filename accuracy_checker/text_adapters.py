@@ -2,11 +2,17 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 V41 = "deepseek_v41"
 K31 = "kimi_k31"
 NAMES = {V41: "DeepSeek-V4.1 Flash", K31: "Kimi K3.1 Pro"}
+
+
+def generation_uses_cache(adapter):
+    """Only the native text decoders have a full-prefix diagnostic baseline."""
+    return adapter not in NAMES or os.getenv("ACC_BENCH_FULL_PREFIX") != "1"
 
 
 def text_adapter(raw):
@@ -167,5 +173,5 @@ def load_text_backbone(path, dtype, devices, chunk_size=8, verbose=True):
         # close() drops cached safetensors handles. Kimi reopens individual
         # shards lazily through the same reader in subsequent MoE forwards.
         reader.close()
-    model._acc_full_prefix = True
+    model._acc_text_adapter = adapter
     return model.eval()

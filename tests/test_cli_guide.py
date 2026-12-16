@@ -81,7 +81,7 @@ class TestCliGuide(unittest.TestCase):
         for family in ("deepseek_v41", "kimi_k31"):
             self.assertIn(f'data-preset="{family}"', self.html)
             self.assertIn(f'<option value="{family}">', self.html)
-        self.assertIn('mode === "boundary" && fullPrefixModel(type)', self.html)
+        self.assertIn('mode === "boundary" && nativeTextModel(type)', self.html)
         self.assertEqual(self.html.count('if (supportsTP(type) && el.prefillParallel.value === "tp")'), 2)
         self.assertIn('setFieldVisibility("activationProfileField", l1Flow && !dspark)', self.html)
         self.assertIn('setFieldVisibility("samplingTraceField", boundary && !replay)', self.html)
@@ -107,7 +107,7 @@ class TestCliGuide(unittest.TestCase):
             for (const family of ["deepseek_v41", "kimi_k31"]) {
                 assert(isMoe(family));
                 assert(!supportsTP(family));
-                assert(modelCapabilities(family, "boundary", false).includes("重算完整前缀"));
+                assert(modelCapabilities(family, "boundary", false).includes("默认启用增量缓存"));
                 assert(modelCapabilities(family, "boundary", true).includes("不执行采样"));
             }
             assert(supportsTP("deepseek_v4") && supportsTP("glm_moe_dsa"));

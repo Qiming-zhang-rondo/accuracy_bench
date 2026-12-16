@@ -135,3 +135,62 @@ def test_evidence_follows_text_schedule_and_excludes_draft_layers(tmp_path):
         assert k["attention"] == ["kda", full, "kda"]
         assert k["ffn"] == ["dense", "moe", "moe"]
         assert k["num_experts_per_tok"] == 2
+
+
+@pytest.mark.parametrize("family", [K31, V41])
+@torch.no_grad()
+def test_boundary_cache_across_batches_exact_logits_and_sampling_trace(family, tmp_path, monkeypatch):
+    from accuracy_checker.inference_check import _hf_generate_conversation_batch
+    from accuracy_checker.text_adapters import generation_uses_cache
+
+    class Tokenizer(_Tokenizer):
+        pad_token_id = None
+
+        def __call__(self, *args, **kwargs):
+            return {"input_ids": torch.tensor([[3, 7, 2, 4, 5, 9, 8]])}
+
+    _checkpoint(tmp_path, family)
+    model = load_text_backbone(str(tmp_path), torch.float32, ["cpu"], verbose=False)
+    model.generation_config.eos_token_id = None
+    model.generation_config.pad_token_id = 0
+    if family == V41:
+        model.generation_config.suppress_tokens = [39]
+
+    calls = []
+
+    def record(module, args, kwargs, output):
+        calls.append((kwargs["input_ids"].clone(), output.logits[:, -1].clone()))
+
+    def run(size, tokens=4):
+        calls.clear()
+        handle = model.register_forward_hook(record, with_kwargs=True)
+        try:
+            rows = _hf_generate_conversation_batch(
+                model, Tokenizer(), [{"role": "user", "content": "test", "_raw_prompt": True}],
+                None, "none", tokens, "cpu", 0, size, 0, sampling_trace_steps=tokens,
+            )
+        finally:
+            handle.remove()
+        assert not model._forward_hooks
+        return rows, list(calls)
+
+    monkeypatch.delenv("ACC_BENCH_FULL_PREFIX", raising=False)
+    batch, cached = run(2)
+    assert [x.shape[1] for x, _ in cached] == [7, 1, 1, 1]
+    for row in batch:
+        assert row["generation_config"]["use_cache"]
+        assert row["decode_stats"] == dict(prefill_tokens=7, decode_steps=3, cached_steps=3,
+                                            min_decode_tokens=1, max_decode_tokens=1)
+        assert len(row["sampling_trace"]["steps"]) == 4
+    # The next batch starts clean even if the previous call had a different batch size.
+    one, _ = run(1, 1)
+    assert one[0]["decode_stats"] == dict(prefill_tokens=7, decode_steps=0, cached_steps=0)
+    monkeypatch.setenv("ACC_BENCH_FULL_PREFIX", "1")
+    assert generation_uses_cache(None)  # Do not alter other model families.
+    baseline, full = run(2)
+    assert [x.shape[1] for x, _ in full] == [7, 8, 9, 10]
+    assert baseline[0]["decode_stats"]["cached_steps"] == 0
+    for i, ((_, actual), (ids, expected)) in enumerate(zip(cached, full)):
+        assert torch.equal(torch.cat([c[0] for c in cached[:i + 1]], dim=1), ids)
+        torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
+    assert [r["raw_text"] for r in batch] == [r["raw_text"] for r in baseline]

@@ -113,10 +113,98 @@ def test_kda_attnres_probes_and_cache_free_generation():
     torch.testing.assert_close(logits[:, :4], model(ids[:, :4]).logits)
     output = model.generate(ids, max_new_tokens=2, do_sample=False, use_cache=False)
     assert output[0, ids.size(1)] == logits[0, -1].argmax()
-    with pytest.raises(NotImplementedError, match="use_cache=False"):
-        model(ids, use_cache=True)
+    torch.testing.assert_close(model(ids, use_cache=True).logits, logits)
     with pytest.raises(ValueError, match="AttnRes blocks"):
         parts.layers[1](h)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@torch.no_grad()
+def test_incremental_kda_keeps_fp32_recurrence_and_short_conv_tail(dtype):
+    attention = get_model_components(_tiny(dtype=dtype)).layers[0].self_attn
+    x = torch.randn(2, 9, 16).to(dtype)
+    state = {}
+    for i in range(x.size(1)):
+        actual = attention(x[:, i:i + 1], state=state)
+        expected = attention(x[:, :i + 1])[:, -1:]
+        torch.testing.assert_close(actual, expected)
+        assert state["recurrent"].dtype == torch.float32
+        assert state["recurrent"].shape == (2, 2, 4, 4)
+        for name in ("q", "k", "v"):
+            projected = getattr(attention, name + "_proj")(x[:, :i + 1]).float()
+            tail = torch.nn.functional.pad(projected.transpose(1, 2), (4, 0))[..., -4:]
+            torch.testing.assert_close(state[name + "_conv"], tail)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@torch.no_grad()
+def test_incremental_gated_dsa_crosses_topk_and_key_tiles(dtype):
+    attention = get_model_components(_tiny(dtype=dtype)).layers[1].self_attn
+    indexer = attention.indexer
+    indexer.topk, indexer.query_block, indexer.key_block = 5, 3, 4
+    attention.query_block = 2
+    x = torch.randn(2, 20, 16).to(dtype)
+    state = {}
+    start = 0
+    for end in range(2, x.size(1) + 1):
+        actual = attention(x[:, start:end], state=state)
+        expected = attention(x[:, :end])[:, start:]
+        torch.testing.assert_close(actual, expected)
+        for key in ("index_key", "key", "value"):
+            assert state[key].length == end
+            assert state[key].data.dtype == dtype
+        start = end
+
+
+@torch.no_grad()
+def test_indexer_cutoff_ties_never_rewrite_earlier_tokens():
+    indexer = get_model_components(_tiny()).layers[1].self_attn.indexer
+    indexer.topk = 3
+    indexer.weights_proj.weight.zero_()  # All valid keys tie even past the cutoff.
+    x, latent = torch.randn(2, 13, 16), torch.randn(2, 13, 6)
+    full = indexer(x, latent)
+    state = {}
+    for i in range(x.size(1)):
+        step = indexer(x[:, i:i + 1], latent[:, i:i + 1], state=state)
+        count = min(i + 1, 3)
+        expected = torch.arange(count).expand(2, -1)
+        torch.testing.assert_close(step[:, 0].sort().values, expected)
+        ordered = full[:, i].sort().values
+        assert (ordered[:, :3 - count] == -1).all()
+        torch.testing.assert_close(ordered[:, -count:], expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@torch.no_grad()
+def test_k31_incremental_logits_and_generate_only_project_new_tokens(dtype):
+    model = _tiny(dtype=dtype)
+    ids = torch.tensor([[24, 34, 24, 42, 8, 41, 9, 29, 16, 24, 31, 19],
+                        [27, 26, 8, 10, 41, 3, 36, 22, 32, 21, 28, 41]])
+    cache = None
+    start = 0
+    for end in range(5, ids.size(1) + 1):
+        step = model(ids[:, start:end], use_cache=True, past_key_values=cache,
+                     attention_mask=torch.ones_like(ids[:, :end]),
+                     position_ids=torch.arange(start, end).unsqueeze(0))
+        expected = model(ids[:, :end], use_cache=False).logits[:, start:]
+        torch.testing.assert_close(step.logits, expected)
+        past = step.get("cache", step.get("past_key_values"))
+        assert cache is None or past is cache
+        cache = past
+        assert cache.get_seq_length() == end
+        assert set(cache.layers) == {0, 1, 2}
+        start = end
+
+    model.generation_config.eos_token_id = None
+    kwargs = dict(max_new_tokens=4, do_sample=False)
+    expected = model.generate(ids[:, :5], use_cache=False, **kwargs)
+    kda, dsa, last = (layer.self_attn for layer in get_model_components(model).layers)
+    lengths = {op: [] for op in (kda.q_proj, dsa.q_a_proj, dsa.indexer.wk, dsa.kv_b_proj, last.k_proj)}
+    for op in lengths:
+        op.register_forward_pre_hook(lambda module, args: lengths[module].append(args[0].size(1)))
+    actual = model.generate(ids[:, :5], **kwargs)
+    assert torch.equal(actual, expected)
+    assert all(sizes == [5, 1, 1, 1] for sizes in lengths.values())
 
 
 @torch.no_grad()
@@ -195,8 +283,9 @@ def test_mxfp4_packed_expert_matches_independent_e2m1(tmp_path):
         reader.close()
 
 
+@pytest.mark.parametrize("use_cache", [False, True])
 @torch.no_grad()
-def test_sampling_trace_preserves_generated_token():
+def test_sampling_trace_preserves_generated_token(use_cache):
     from accuracy_checker.sampling_trace import trace_sampling
 
     class Tokenizer:
@@ -206,7 +295,7 @@ def test_sampling_trace_preserves_generated_token():
 
     model = _tiny()
     ids = torch.arange(2, 6).unsqueeze(0)
-    kwargs = dict(use_cache=False, max_new_tokens=2, temperature=0.7, top_k=5, do_sample=True)
+    kwargs = dict(use_cache=use_cache, max_new_tokens=2, temperature=0.7, top_k=5, do_sample=True)
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(11)
         expected = model.generate(ids, **kwargs)

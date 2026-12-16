@@ -1,9 +1,9 @@
-"""DeepSeek-V4.1 Flash text decoder, eager full-prefix diagnostic path.
+"""DeepSeek-V4.1 Flash text decoder for full-prefix and incremental diagnostics.
 
 Equations and released tensor layout: deepseek-ai/DeepSeek-V4.1-Flash-1214,
 inference/{model,engram,kernel}.py. The benchmark compares decoded weights
 with floating-point attention state. It does not emulate deployment cache
-packing, image spans, speculative decoding or cached incremental generation.
+packing, image spans or speculative decoding.
 """
 
 from __future__ import annotations
@@ -16,8 +16,9 @@ from pathlib import Path
 import torch
 from torch import nn
 from torch.nn import functional as F
-from transformers import GenerationMixin, PretrainedConfig, PreTrainedModel
-from transformers.modeling_outputs import CausalLMOutputWithPast
+from transformers import PretrainedConfig, PreTrainedModel
+
+from .prefix_cache import PrefixCache, PrefixGenerationMixin, append_tokens, cached_logits_output, causal_topk
 
 
 def is_v41(config):
@@ -48,7 +49,7 @@ class DeepseekV41Config(PretrainedConfig):
             hc_mult=4, hc_sinkhorn_iters=20, hc_eps=1e-6, engram_layer_ids=[],
             candidate_source_layer_id=-1, candidate_block_size=8, candidate_topk_blocks=2048,
             compress_rope_theta=160000., rope_theta=10000., tie_word_embeddings=False,
-            max_position_embeddings=1048576, use_cache=False,
+            max_position_embeddings=1048576, use_cache=True,
         )
         fields.update(kwargs)
         n = fields["num_hidden_layers"]
@@ -70,7 +71,7 @@ class DeepseekV41Config(PretrainedConfig):
         super().__init__(**fields)
         self.v41_yarn = yarn
         self.rope_theta = theta
-        self.use_cache = False
+        self.use_cache = fields["use_cache"]
         for token in ("pad_token_id", "bos_token_id", "eos_token_id"):
             if token in fields:
                 setattr(self, token, fields[token])
@@ -218,7 +219,7 @@ def _hash_layout(c, i):
     return sizes
 
 
-def _hash_ids(ids, token_map, c, i, sizes):
+def _hash_ids(ids, token_map, c, i, sizes, slot=None):
     import numpy as np
     ids = ids.detach().cpu().long()
     if ids.min() < 0 or ids.max() >= len(token_map):
@@ -227,7 +228,16 @@ def _hash_ids(ids, token_map, c, i, sizes):
     rng = np.random.default_rng(i * 10007)
     bound = max(1, np.iinfo(np.int64).max // c.engram_compressed_vocab_size // 2)
     multipliers = torch.from_numpy(1 + 2 * rng.integers(bound, size=length, dtype=np.int64))
-    history = F.pad(token_map[ids], (length - 1, 0), value=int(token_map[c.engram_pad_token_id]))
+    # Only the previous n-1 normalized IDs are needed. Hash and look up rows
+    # for this input chunk, never for the preceding prompt during decode.
+    current = token_map[ids]
+    previous = slot.get("engram_tail") if slot is not None else None
+    if previous is None:
+        history = F.pad(current, (length - 1, 0), value=int(token_map[c.engram_pad_token_id]))
+    else:
+        history = torch.cat((previous, current), 1)
+    if slot is not None:
+        slot["engram_tail"] = history[:, 1 - length:].clone()
     products = history.unfold(1, length, 1).flip(-1) * multipliers
     buckets = torch.tensor(sizes, dtype=torch.long, device="cpu")
     rolling = products[..., 0]
@@ -251,17 +261,17 @@ class _Engram(nn.Module):
         self.q_weight = nn.Parameter(torch.ones(c.hc_mult, c.hidden_size))
         self.k_weight = nn.Parameter(torch.ones_like(self.q_weight))
 
-    def forward(self, x, ids):
+    def forward(self, x, ids, slot=None):
         c = self.config
         if ids is None or tuple(ids.shape) != tuple(x.shape[:2]):
-            raise ValueError("V4.1 Engram requires the full aligned input_ids")
+            raise ValueError("V4.1 Engram requires aligned input_ids")
         if self.store is not None:
             mapping = _token_map(Path(self.store.path) / "tokenizer.json", c.engram_compressed_vocab_size)
         else:
             if c.engram_compressed_vocab_size != c.vocab_size:
                 raise ValueError("V4.1 Engram requires a tokenizer.json for compressed IDs")
             mapping = torch.arange(c.vocab_size, device="cpu")
-        indices = _hash_ids(ids, mapping, c, self.idx, self.sizes)
+        indices = _hash_ids(ids, mapping, c, self.idx, self.sizes, slot)
         if self.store is None:
             values = self.embed(indices.to(x.device))
         else:
@@ -287,7 +297,7 @@ class _Norm(nn.Module):
         return (self.weight.float() * (h * torch.rsqrt(h.square().mean(-1, keepdim=True) + self.eps))).to(x.dtype)
 
 
-def _angles(c, length, compressed, device):
+def _angles(c, length, compressed, device, start=0):
     d = c.qk_rope_head_dim
     base = c.compress_rope_theta if compressed else c.rope_theta
     band = torch.arange(d // 2, dtype=torch.float32, device=device)
@@ -296,11 +306,11 @@ def _angles(c, length, compressed, device):
     if compressed and yarn.get("original_max_position_embeddings", 0) > 0:
         def cutoff(beta):
             return math.log(yarn["original_max_position_embeddings"] / (2 * math.pi * beta)) * d / (2 * math.log(base))
-        start = max(0, math.floor(cutoff(yarn.get("beta_fast", 32))))
+        begin = max(0, math.floor(cutoff(yarn.get("beta_fast", 32))))
         end = min(d - 1, math.ceil(cutoff(yarn.get("beta_slow", 1))))
-        ramp = ((band - start) / max(end - start, 1e-3)).clamp(0, 1)
+        ramp = ((band - begin) / max(end - begin, 1e-3)).clamp(0, 1)
         frequency = frequency * (1 - ramp) + (frequency / yarn["factor"]) * ramp
-    theta = torch.arange(length, device=device, dtype=torch.float32)[:, None] * frequency
+    theta = torch.arange(start, start + length, device=device, dtype=torch.float32)[:, None] * frequency
     return theta.cos(), theta.sin()
 
 
@@ -337,17 +347,27 @@ class _Compressor(nn.Module):
             self.gate_proj = _FloatLinear(c.hidden_size, c.head_dim, bias=False)
         self.kv_norm = _Norm(c.head_dim, c.rms_norm_eps)
 
-    def forward(self, x):
+    def forward(self, x, slot=None):
         r = self.ratio
         if r == 1:
             return self.kv_norm(self.kv_proj(x))
-        groups = x.shape[1] // r
-        cut = x[:, :groups * r].float()
-
-        def project(mod):
-            return mod(cut).unflatten(1, (groups, r))
-
-        pooled = (project(self.kv_proj) * project(self.gate_proj).softmax(2)).sum(2)
+        # The no-cache oracle discards the final partial group. For cached
+        # decode, retain its two FP32 projections until the group completes.
+        cut = (x if slot is not None else x[:, :x.shape[1] // r * r]).float()
+        kv, scores = self.kv_proj(cut), self.gate_proj(cut)
+        if slot is not None:
+            prev = slot.pop("partial", None)
+            if prev is not None:
+                kv = torch.cat((prev[0], kv), 1)
+                scores = torch.cat((prev[1], scores), 1)
+            if kv.size(1) % r:
+                end = kv.size(1) // r * r
+                slot["partial"] = (kv[:, end:].detach().clone(), scores[:, end:].detach().clone())
+                kv, scores = kv[:, :end], scores[:, :end]
+        groups = kv.size(1) // r
+        if not groups:
+            return kv.to(x.dtype)
+        pooled = (kv.unflatten(1, (groups, r)) * scores.unflatten(1, (groups, r)).softmax(2)).sum(2)
         return self.kv_norm(pooled.to(x.dtype))
 
 
@@ -358,8 +378,10 @@ def _candidates(scores, visible, size, count):
     last = (visible - 1) // size
     block = torch.arange(maxima.shape[-1], device=scores.device)
     maxima.masked_fill_(block == last, torch.inf)
-    selected = maxima.topk(min(count, maxima.shape[-1]), dim=-1)
-    return selected.indices.masked_fill(selected.values == -torch.inf, -1)
+    selected = causal_topk(maxima, min(count, maxima.shape[-1]), block)
+    # Preserve the newest-first, descending-score candidate layout.
+    values = maxima.gather(-1, selected.clamp_min(0)).masked_fill_(selected < 0, -torch.inf)
+    return selected.gather(-1, values.argsort(dim=-1, descending=True))
 
 
 class _Indexer(nn.Module):
@@ -372,7 +394,7 @@ class _Indexer(nn.Module):
             self.wk = nn.Linear(c.head_dim, c.index_head_dim, bias=False)
             self.k_norm = _Norm(c.index_head_dim, c.rms_norm_eps)
 
-    def forward(self, x, qr, angles, state):
+    def forward(self, x, qr, angles, state, start=0):
         c = self.config
         keys = state["index_key"]
         batch, seq = x.shape[:2]
@@ -391,7 +413,7 @@ class _Indexer(nn.Module):
         prune_blocks = nk > c.candidate_topk_blocks * c.candidate_block_size
         for lo in range(0, seq, step):
             hi = min(seq, lo + step)
-            visible = (torch.arange(lo + 1, hi + 1, device=x.device) // ratio)[:, None]
+            visible = (torch.arange(start + lo + 1, start + hi + 1, device=x.device) // ratio)[:, None]
             heads = torch.einsum("bqhd,bkd->bqhk", q[:, lo:hi], keys)
             scores = (heads.relu() * weights[:, lo:hi, :, None]).sum(-2)
             scores.masked_fill_(arange >= visible, -torch.inf)
@@ -404,30 +426,60 @@ class _Indexer(nn.Module):
                 table.scatter_(-1, allowed + 1, True)
                 scores.masked_fill_(~table[..., 1:].repeat_interleave(c.candidate_block_size, dim=-1)[..., :nk],
                                     -torch.inf)
-            best = scores.topk(count, dim=-1, sorted=False)
-            valid = best.indices.masked_fill(best.values == -torch.inf, nk).sort(dim=-1).values
+            # Appending masked future columns must not alter a historical
+            # key choice at a tied BF16 cutoff. Keep chronological KV order.
+            best = causal_topk(scores, count, arange)
+            valid = best.masked_fill(best < 0, nk).sort(dim=-1).values
             parts.append(valid.masked_fill(valid == nk, -1).int())
         if candidates:
             state["candidate_blocks"] = torch.cat(candidates, dim=1)
         return torch.cat(parts, dim=1)
 
 
-def _sparse_attend(q, kv, subset, sink, window):
+def _window_kv(slot, kv, window, start):
+    """Seed the chronological SWA ring, then overwrite one slot per step."""
+    if start:
+        ring = slot["window_kv"]
+        ring[:, start % window].copy_(kv[:, 0].detach())
+        return ring
+    # Prefill attention uses every prompt row, but retain only its last window.
+    ring = slot["window_kv"] = kv.new_empty(kv.size(0), window, kv.size(2))
+    count = min(kv.size(1), window)
+    first = (kv.size(1) - count) % window
+    split = min(window - first, count)
+    tail = kv[:, -count:].detach()
+    ring[:, first:first + split].copy_(tail[:, :split])
+    if split < count:
+        ring[:, :count - split].copy_(tail[:, split:])
+    return kv
+
+
+def _sparse_attend(q, kv, subset, sink, window, *, start=0, compressed=None):
     """Joint normalizer for window, selected compressed positions and the zero-valued sink."""
     batch, seq, heads, width = q.shape
-    window = min(window, seq)
+    window = min(window, start + seq)
     span = torch.arange(window, device=q.device)
     batch_idx = torch.arange(batch, device=q.device)[:, None, None]
     sink = sink.float().view(1, 1, heads, 1)
     out = []
     for lo in range(0, seq, 64):
         hi = min(lo + 64, seq)
-        position = torch.arange(lo, hi, device=q.device)
+        position = torch.arange(start + lo, start + hi, device=q.device)
         ids = (position[:, None] - (window - 1) + span).expand(batch, -1, -1)
-        if subset is not None:
+        if start:
+            # Single-token decode sees just the occupied part of the ring,
+            # in exactly the chronological order of the full-prefix oracle.
+            ids = ids.remainder(kv.shape[1])
+        if subset is not None and compressed is None:
             extra = subset[:, lo:hi]
             ids = torch.cat((ids, torch.where(extra < 0, -1, extra + seq)), -1)
-        block = kv[batch_idx, ids.clamp_min(0)].float()
+        block = kv[batch_idx, ids.clamp_min(0)]
+        if compressed is not None and subset.size(-1):
+            # Never concatenate the full compressed prefix to a decode ring.
+            extra = subset[:, lo:hi].long()
+            block = torch.cat((block, compressed[batch_idx, extra.clamp_min(0)]), 2)
+            ids = torch.cat((ids, extra), -1)
+        block = block.float()
         logits = (q[:, lo:hi].float() @ block.transpose(-1, -2)) * (width ** -0.5)
         logits.masked_fill_(ids.unsqueeze(-2) < 0, -torch.inf)
         scores = torch.cat((logits, sink.expand(batch, hi - lo, -1, -1)), -1)
@@ -455,26 +507,43 @@ class _Attention(nn.Module):
         if i in c.index_source_layer_ids:
             self.indexer = _Indexer(c, i)
 
-    def forward(self, x, state):
+    def forward(self, x, state, *, slot=None, start=0):
         c, r = self.config, self.ratio
         seq = x.size(1)
-        angles = _angles(c, seq, bool(r), x.device)
+        angles = _angles(c, seq, bool(r), x.device, start)
         qr = self.q_a_norm(self.q_a_proj(x))
         q = _rotate(self.q_b_proj(qr).unflatten(-1, (c.num_attention_heads, c.head_dim)), angles)
         kv = _rotate(self.kv_norm(self.kv_proj(x)), angles)
-        selected = None
+        if slot is not None:
+            kv = _window_kv(slot, kv, c.sliding_window, start)
+        selected = compressed = None
         if r:
             if hasattr(self, "compressor"):
-                latent = self.compressor(x)
-                theta = tuple(a[:seq - seq % r:r] for a in angles)
-                k = self.indexer.k_norm(self.indexer.wk(latent))
-                state["index_key"] = _rotate(k, theta)
-                state["compressed_kv"] = _rotate(latent, theta)
+                latent = self.compressor(x, slot=slot)
+                if latent.size(1):
+                    # A pooled row uses the position of its first token. A
+                    # just-completed pair therefore rotates at start-1.
+                    theta = (_angles(c, 1, True, x.device, start - start % r) if start % r else
+                             tuple(a[:seq - seq % r:r] for a in angles))
+                    k = self.indexer.k_norm(self.indexer.wk(latent))
+                    state["index_key"] = _rotate(k, theta)
+                    state["compressed_kv"] = _rotate(latent, theta)
+                else:
+                    state["compressed_kv"] = x.new_empty((x.size(0), 0, c.head_dim))
+                    state["index_key"] = x.new_empty((x.size(0), 0, c.index_head_dim))
+                if slot is not None:
+                    for key in ("compressed_kv", "index_key"):
+                        state[key] = append_tokens(slot, key, state[key], dim=1)
             if hasattr(self, "indexer"):
-                state["index_ids"] = self.indexer(x, qr, angles, state)
+                state["index_ids"] = self.indexer(x, qr, angles, state, start=start)
             selected = state["index_ids"]
-            kv = torch.cat((kv, state["compressed_kv"]), 1)
-        context = _rotate(_sparse_attend(q, kv, selected, self.sinks, c.sliding_window), angles, inverse=True)
+            if slot is None:
+                kv = torch.cat((kv, state["compressed_kv"]), 1)
+            else:
+                compressed = state["compressed_kv"]
+        output = _sparse_attend(q, kv, selected, self.sinks, c.sliding_window,
+                                start=start, compressed=compressed)
+        context = _rotate(output, angles, inverse=True)
         grouped = context.view(x.size(0), seq, c.o_groups, -1)
         reduced = self.o_a_proj(grouped)
         return self.o_b_proj(reduced.flatten(-2))
@@ -593,10 +662,25 @@ class _MoE(nn.Module):
 
 
 class _Context:
-    """Per-model, per-prefix state. Dropping a layer's weights does not drop its consumers."""
+    """Intra-step sharing. L1/L2 also snapshot this state for layer replay."""
     def __init__(self):
         self.next_layer = 0
         self.tensors = {}
+
+    def for_layer(self, attention, device, slot, start):
+        state = {}
+        overwrite = hasattr(attention, "compressor") or not attention.ratio
+        for key, value in self.tensors.items():
+            if overwrite and key != "pre_mix":
+                continue
+            if slot is not None and key in ("compressed_kv", "index_key") and value.device != device:
+                # Mirror a shared source at the first consumer of each PP
+                # stage. Transfer only newly completed groups on decode.
+                delta = value[:, start // attention.ratio:].to(device)
+                state[key] = append_tokens(slot, key, delta)
+            else:
+                state[key] = value.to(device)
+        return state
 
 
 class DeepseekV41DecoderLayer(nn.Module):
@@ -628,42 +712,44 @@ class DeepseekV41DecoderLayer(nn.Module):
         self.context.next_layer = self.layer_idx
         self.context.tensors = dict(state)
 
-    def forward(self, hidden_states, input_ids=None, v41_state=None, **kwargs):
+    def forward(self, hidden_states, input_ids=None, v41_state=None, *,
+                context=None, slot=None, start=0, **kwargs):
         x = hidden_states
+        context = self.context if context is None else context
         if x.ndim != 4 or x.shape[-2:] != (self.config.hc_mult, self.config.hidden_size):
             raise ValueError("DeepSeek-V4.1 requires [batch, seq, hc_mult, hidden_size]")
         if v41_state is not None:
+            if slot is not None:
+                raise ValueError("V4.1 layer replay cannot be combined with an incremental cache")
             self.restore_state(v41_state)
         if self.layer_idx == 0:
             image_id = getattr(self.config, "image_token_id", None)
             if input_ids is not None and image_id is not None and (input_ids == image_id).any():
                 raise ValueError("V4.1 text decoder does not process image placeholders")
-            self.context.tensors.clear()
-            self.context.next_layer = 0
+            context.tensors.clear()
+            context.next_layer = 0
             pre = x.new_zeros(x.shape[:-1], dtype=torch.float32)
             pre[..., 0] = 1.
             state = {}
         else:
-            if self.context.next_layer != self.layer_idx:
+            if context.next_layer != self.layer_idx:
                 raise ValueError(f"V4.1 missing preceding state for layer {self.layer_idx}")
-            overwrite = hasattr(self.self_attn, "compressor")
-            state = {k: v.to(x.device) for k, v in self.context.tensors.items()
-                     if not overwrite or k == "pre_mix"}
+            state = context.for_layer(self.self_attn, x.device, slot, start)
             pre = state.pop("pre_mix")
             if pre.shape != x.shape[:-1]:
                 raise ValueError("V4.1 cross-layer state does not match the current prefix")
         if self.engram is not None:
-            x = self.engram(x, input_ids)
+            x = self.engram(x, input_ids, slot=slot)
         # Staggered mHC: the previous FFN supplies this attention's readout.
         # The current attention's readout is used by this FFN, one stage later.
         read, write, residual = self.attn_hc(x)
-        attn = self.self_attn(self.input_layernorm(_mix(x, pre)), state)
+        attn = self.self_attn(self.input_layernorm(_mix(x, pre)), state, slot=slot, start=start)
         x = _residual(x, attn, write, residual)
         nxt, write, residual = self.ffn_hc(x)
         ffn = self.mlp(self.post_attention_layernorm(_mix(x, read)))
         state["pre_mix"] = nxt
-        self.context.tensors = state
-        self.context.next_layer = self.layer_idx + 1
+        context.tensors = state
+        context.next_layer = self.layer_idx + 1
         return _residual(x, ffn, write, residual)
 
 
@@ -672,13 +758,14 @@ class _Collapse(nn.Module):
         super().__init__()
         self.context, self.n = context, n
 
-    def forward(self, x):
-        if self.context.next_layer != self.n:
+    def forward(self, x, context=None):
+        context = self.context if context is None else context
+        if context.next_layer != self.n:
             raise ValueError("V4.1 logits require the final layer's pre_mix")
-        return _mix(x, self.context.tensors["pre_mix"].to(x.device))
+        return _mix(x, context.tensors["pre_mix"].to(x.device))
 
 
-class DeepseekV41ForCausalLM(PreTrainedModel, GenerationMixin):
+class DeepseekV41ForCausalLM(PreTrainedModel, PrefixGenerationMixin):
     config_class = DeepseekV41Config
     base_model_prefix = "model"
 
@@ -711,24 +798,27 @@ class DeepseekV41ForCausalLM(PreTrainedModel, GenerationMixin):
 
     def forward(self, input_ids, attention_mask=None, position_ids=None, use_cache=False,
                 past_key_values=None, cache=None, logits_to_keep=0, return_dict=True, **kwargs):
-        if use_cache or cache is not None or past_key_values is not None:
-            raise ValueError("V4.1 full-prefix diagnostics require use_cache=False")
         if kwargs.get("pixel_values") is not None or kwargs.get("images") is not None:
             raise ValueError("V4.1 text decoder does not process images")
-        if attention_mask is not None and (attention_mask.shape != input_ids.shape or not (attention_mask == 1).all()):
-            raise ValueError("V4.1 requires unpadded full-prefix input_ids")
-        if position_ids is not None and not (position_ids == torch.arange(input_ids.size(1), device=position_ids.device)).all():
-            raise ValueError("V4.1 requires zero-based contiguous full-prefix positions")
+        cache = PrefixCache.resolve(self, input_ids, attention_mask, position_ids, use_cache, past_key_values, cache)
+        start = cache.seen_tokens if cache is not None else 0
+        # Do not pin the prompt's candidate indices or KV views in the
+        # model's L1/L2 context between generation calls.
+        context = _Context() if cache is not None else None
         x = self.model.embed_tokens(input_ids.to(self.model.embed_tokens.weight.device))
         x = x.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1)
         for block in self.model.layers:
-            x = block(x.to(block.input_layernorm.weight.device), input_ids=input_ids)
-        x = self.model.hc_head(x)
+            slot = cache.layers.setdefault(block.layer_idx, {}) if cache is not None else None
+            x = block(x.to(block.input_layernorm.weight.device), input_ids=input_ids,
+                      context=context, slot=slot, start=start)
+        x = self.model.hc_head(x, context=context)
         x = self.model.norm(x.to(self.model.norm.weight.device))
         if isinstance(logits_to_keep, int):
             x = x[:, -logits_to_keep:]
         else:
             x = x[:, logits_to_keep.to(x.device)]
         logits = self.lm_head(x.to(self.lm_head.weight.device)).to(input_ids.device)
-        output = CausalLMOutputWithPast(logits=logits)
+        if cache is not None:
+            cache.seen_tokens += input_ids.size(1)
+        output = cached_logits_output(logits, cache)
         return output if return_dict else output.to_tuple()

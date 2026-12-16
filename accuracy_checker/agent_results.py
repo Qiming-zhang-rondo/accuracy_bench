@@ -153,6 +153,10 @@ def _boundary(overview, execution, archive):
                 result[side + "_runs"] = _numbers(
                     runs, "completed_runs badcase_runs inconclusive_runs clean_runs badcase_rate "
                     "first_badcase_run stopped_early")
+            if execution.get(side + "_first_batch"):
+                result[side + "_first_batch"] = _numbers(
+                    execution[side + "_first_batch"],
+                    "prefill_tokens decode_steps cached_steps min_decode_tokens max_decode_tokens")
     return result
 
 

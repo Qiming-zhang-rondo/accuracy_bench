@@ -92,7 +92,7 @@ MCP 调用 `preflight` 和 `submit_diagnosis` 时，把下列 JSON 放入 `task`
 {"mode":"boundary","model":"k31-pro","messages":[{"role":"user","content":"你好"}],"thinking":false,"temperature":0.9,"top_p":1.0,"top_k":20,"max_new_tokens":8,"sampling_trace_steps":8}
 ```
 
-Boundary 默认只跑 Quant，`run_ref=true` 需要已注册 Ref。仅在有部署现场证据时提供 `framework_bad_reproduced`。生成参数需用 `messages` 传入。固定 `seed` 时每次单独执行。`num_runs` 最多 100，`concurrency` 最多 16，单次最多 4096 个新 token，合计最多 65536。新模型按全前缀重算，先用短输入和少量生成步验证。
+Boundary 默认只跑 Quant，`run_ref=true` 需要已注册 Ref。仅在有部署现场证据时提供 `framework_bad_reproduced`。生成参数需用 `messages` 传入。固定 `seed` 时每次单独执行。`num_runs` 最多 100，`concurrency` 最多 16，单次最多 4096 个新 token，合计最多 65536。DeepSeek-V4.1 Flash 和 Kimi K3.1 Pro 默认增量解码。`boundary.quant_first_batch` 和 `boundary.ref_first_batch` 记录首批的 `prefill_tokens`、`decode_steps`、`cached_steps` 及有解码时每步的最小、最大输入长度。服务进程设置 `ACC_BENCH_FULL_PREFIX=1` 可切回完整前缀对照，此时 `full_prefix_recompute` 为 `true`。偶现模式仅按指定位置做一次无缓存前向。
 
 ```json
 {"mode":"intermittent","model":"v41-flash","capture":"case-01"}

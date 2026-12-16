@@ -10,7 +10,7 @@ from typing import Annotated, Literal, Union
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .model_evidence import describe_checkpoint
-from .text_adapters import text_adapter, validate_pair
+from .text_adapters import generation_uses_cache, text_adapter, validate_pair
 
 Alias = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")]
 JobId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
@@ -220,7 +220,7 @@ def inspect_model(profile):
         "layers": evidence.get("num_hidden_layers"), "modes": modes,
         "captures": sorted(profile.captures), "prefill_parallel": "pp",
         "attention": sorted(set(filter(None, evidence.get("attention", [])))),
-        "full_prefix_recompute": bool(kind),
+        "full_prefix_recompute": not generation_uses_cache(kind),
         "activation_profile_modes": [m for m in modes if m in ("l1", "full")],
         "sampling_trace_mode": "boundary",
         "external_rotation_modes": [m for m in modes if m != "boundary" and m != "intermittent"]

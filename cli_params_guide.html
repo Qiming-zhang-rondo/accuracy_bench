@@ -824,7 +824,7 @@
             <tr><td><code>--expert_chunk_size</code></td><td>L1 自动；boundary 8</td><td>L1 grouped_dual 或 boundary resident expert 的临时反量化分块；越小越省峰值显存。</td></tr>
             <tr><td><code>--kimi_kda_backend</code></td><td>auto</td><td>auto / torch / chunk / fused_recurrent；auto 在 Ascend 上预装纯 torch import shim，无需 fla-core，并使用等价的 torch KDA recurrence。</td></tr>
             <tr><td><code>--output_dir</code></td><td>自动</td><td>单次报告目录；留空或填写 reports 时自动创建带时间戳目录。重复使用已有非空目录时自动创建同级归档，避免覆盖历史。</td></tr>
-            <tr><td><code>--model_type</code></td><td>auto</td><td>支持 dense、moe、GLM、DeepSeek-V4、Qwen3 系列、Kimi K3、IQuest-Q1 与 dspark。DeepSeek-V4.1 Flash / 1214 使用 <code>deepseek_v41</code>，Kimi-K3.1-Pro 使用 <code>kimi_k31</code>。这两个版本限文本，L1 / full 固定 PP、grouped_dual、dequantize，L2 回放 L1 缓存。Boundary 不启用 KV cache，逐步生成会重复计算完整前缀。</td></tr>
+            <tr><td><code>--model_type</code></td><td>auto</td><td>支持 dense、moe、GLM、DeepSeek-V4、Qwen3 系列、Kimi K3、IQuest-Q1 与 dspark。DeepSeek-V4.1 Flash / 1214 使用 <code>deepseek_v41</code>，Kimi-K3.1-Pro 使用 <code>kimi_k31</code>。这两个版本限文本，L1 / full 固定 PP、grouped_dual、dequantize，L2 回放 L1 缓存。Boundary 默认启用增量缓存，偶现问题仅按捕获的 ID 回放一次。</td></tr>
             <tr><td><code>--dspark_sample</code></td><td>空（必需）</td><td>DSpark verifier hidden-state .pt；包含 input_ids、hidden_states、loss_mask 等。</td></tr>
             <tr><td><code>--dspark_seed</code></td><td>0</td><td>DSpark anchor/noise 确定性采样 seed。</td></tr>
             <tr><td><code>--dspark_max_anchors</code></td><td>8</td><td>DSpark 单次诊断最大 anchor 数，工具会按样本和 config 自动下调。</td></tr>
@@ -1113,7 +1113,7 @@
         return ["moe", "glm_moe_dsa", "deepseek_v4", "deepseek_v41", "qwen3_moe", "qwen3_5_moe", "qwen3_6", "qwen3_6_moe", "qwen4_exp", "kimi_k3", "kimi_k31", "iquest_q1"].indexOf(type) !== -1;
       }
 
-      function fullPrefixModel(type) {
+      function nativeTextModel(type) {
         return type === "deepseek_v41" || type === "kimi_k31";
       }
 
@@ -1124,14 +1124,14 @@
       function modelCapabilities(type, mode, replay) {
         if (mode === "screening") return "";
         if (type === "dspark") return "独立草稿模型只做 L1 样本对齐，不支持逐层激活诊断、采样追踪或 TP。";
-        var prefix = fullPrefixModel(type) ? "仅文本 · PP · " : "";
+        var prefix = nativeTextModel(type) ? "仅文本 · PP · " : "";
         if (mode === "boundary") {
           var note = replay ? "偶现回放对齐相同位置的分数，不执行采样。" : "必现生成可开启采样追踪，核对 LM Head 和温度缩放前后的分数。";
-          if (fullPrefixModel(type)) note += replay ? "整段前缀一次回放，不启用 KV cache。" : "不启用 KV cache，每步重算完整前缀，长输出较慢。";
+          if (nativeTextModel(type)) note += replay ? "整段前缀一次回放，不启用 KV cache。" : "默认启用增量缓存，首轮处理完整输入，之后每步只计算一个新 token。未模拟部署侧 KV 量化。";
           return prefix + note;
         }
         if (mode === "l2") return prefix + "L2 读取同输入的 L1 缓存。激活热力图需在 L1 或 full 时采集。";
-        if (fullPrefixModel(type)) prefix += "grouped_dual · dequantize。";
+        if (nativeTextModel(type)) prefix += "grouped_dual · dequantize。";
         else if (type === "qwen4_exp") prefix = "仅文本 · TP 只并行 QSA indexer。";
         else if (type === "glm_moe_dsa" || type === "deepseek_v4") prefix = "TP 仅加速长 prefill，层仍按 PP 放置。";
         else if (type !== "auto") prefix = "按层分片 PP。";
@@ -1380,14 +1380,11 @@
         if (!quant) addIssue(errors, "quantModel", "必须填写 Quant 模型绝对路径");
         if (quant && !isAbsoluteLinuxPath(quant)) addIssue(errors, "quantModel", "必须是以 / 开头且不含换行或占位符的 Linux 路径");
         if (ref && quant && ref === quant) addIssue(errors, "quantModel", "Ref 与 Quant 不能指向同一个 checkpoint");
-        if (mode !== "screening" && fullPrefixModel(type)) {
+        if (mode !== "screening" && nativeTextModel(type)) {
           var refFamily = inferFromPath(ref.toLowerCase());
           var quantFamily = inferFromPath(quant.toLowerCase());
           if ([refFamily, quantFamily].some(function (family) { return family !== "auto" && family !== type; })) {
             warnings.push("模型路径与所选版本可能不一致，请核对两侧 config.json 的架构和权重布局。");
-          }
-          if (mode === "boundary" && el.boundaryIssueMode.value !== "intermittent") {
-            warnings.push("此版本不使用 KV cache，每步重算完整前缀。建议先用较少的生成步数验证。");
           }
         }
 
@@ -1505,7 +1502,7 @@
               requestData.messages.forEach(function (message, index) {
                 if (!message || typeof message !== "object" || typeof message.role !== "string" || (!("content" in message) && !message.tool_calls)) {
                   addIssue(errors, "requestJson", "messages[" + index + "] 必须包含 role 和 content/tool_calls");
-                } else if (fullPrefixModel(type) && Array.isArray(message.content) &&
+                } else if (nativeTextModel(type) && Array.isArray(message.content) &&
                            message.content.some(function (part) { return !part || part.type !== "text"; })) {
                   addIssue(errors, "requestJson", "当前模型仅支持文本，请移除 messages[" + index + "] 的非文本内容。");
                 }
@@ -1553,7 +1550,7 @@
             }
           });
           var maxTokens = Number(el.maxNewTokens.value) || (requestData && (requestData.max_new_tokens || requestData.max_tokens)) || 1024;
-          if (!fullPrefixModel(type) && maxTokens * Math.min(Number(el.concurrency.value), Number(el.numRuns.value)) > 65536) {
+          if (maxTokens * Math.min(Number(el.concurrency.value), Number(el.numRuns.value)) > 65536) {
             warnings.push("max_new_tokens × concurrency 较大，请确认 KV cache 显存余量");
           }
           var showSummary = !!requestData && !errors.some(function (issue) {
@@ -1681,7 +1678,7 @@
           delete el.compareMode.dataset.manual;
         }
         var compare = dspark ? "dual" : (isMoe(type) ? "grouped_dual" : el.compareMode.value);
-        var dequantOnly = dspark || type === "iquest_q1" || fullPrefixModel(type);
+        var dequantOnly = dspark || type === "iquest_q1" || nativeTextModel(type);
         var quantMethod = dequantOnly ? "dequantize" : el.quantMethod.value;
         var commands = [];
         var args = [];
@@ -1730,7 +1727,7 @@
 
         if (usingRef()) args.push(line("--ref_model", refPath));
         args.push(line("--quant_model", quantPath));
-        if (["l1", "l2", "full"].includes(mode) || (mode === "boundary" && fullPrefixModel(type))) {
+        if (["l1", "l2", "full"].includes(mode) || (mode === "boundary" && nativeTextModel(type))) {
           args.push(line("--model_type", type));
         }
 
@@ -1938,7 +1935,7 @@
           el.visibleDevices.value = "0,1,2,3,4,5,6,7";
           el.layersPerShard.value = "2";
           el.cacheTopK.value = "5";
-        } else if (fullPrefixModel(name)) {
+        } else if (nativeTextModel(name)) {
           el.mode.value = "l1";
           el.modelType.value = name;
           el.modelSizeB.value = "";

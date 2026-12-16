@@ -115,7 +115,7 @@ def torch_recurrent_kda(
     use_gate_in_kernel: bool = False,
     use_beta_sigmoid_in_kernel: bool = False,
     allow_neg_eigval: bool = False,
-    safe_gate: bool = False,
+    safe_gate: Optional[bool] = None,
     lower_bound: Optional[float] = None,
     state_v_first: bool = False,
     cu_seqlens: Optional[torch.Tensor] = None,
@@ -192,6 +192,10 @@ def torch_recurrent_kda(
         if bias_view is not None:
             gate_input = gate_input + bias_view
         rate = torch.exp(a_view)
+        # K3 prefill passes safe_gate explicitly. FLA fused_recurrent_kda
+        # selects the same bounded decay from lower_bound alone on decode.
+        if safe_gate is None:
+            safe_gate = lower_bound is not None
         if safe_gate:
             if lower_bound is None or not (-5 <= lower_bound < 0):
                 raise ValueError("safe KDA gate requires lower_bound in [-5, 0)")

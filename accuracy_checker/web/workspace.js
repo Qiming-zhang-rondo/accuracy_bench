@@ -230,6 +230,8 @@ function renderEvidence(){
     ['阈值首穿',o.first_threshold_crossing_layer==null?undefined:layerName(o.first_threshold_crossing_layer)],
     ['干预边界',o.best_repair_point],['候选算子',o.source_candidate],['命中注入点',o.ground_truth_hit]
   ];
+  const batchInfo=b=>b ? `Prefill ${b.prefill_tokens} tokens · Decode ${b.decode_steps} 步`
+    +(b.decode_steps ? ` · ${b.cached_steps} 步传入缓存 · 每步最多 ${b.max_decode_tokens} tokens` : '') : undefined;
   const coverageHint=`<div class="limit">${icon('info')}<div><b>KV Cache · 未验证部署侧量化</b>　${esc(coverage)}
     固定 Q/K/V 与位置，再分别对照 C16、C8。核对缓存字节、Q/K 分组、QFA 的 P 量化与 scale_alg、V scale。滑窗和全局层需分开测，保留窗口前后各一段输入。</div></div>`;
   const soft=R.sampling_traces?.flatMap(r=>r.trace?.steps||[]).map(s=>s.softcap).filter(Boolean)||[];
@@ -242,7 +244,8 @@ function renderEvidence(){
     <div><h3>输入与复现</h3>${fieldList([['输入类型',input.source||o.input_mode],['模板设置',input.chat_template_mode],['套用模板',input.template_applied],
       ['长度',input.token_count??cap.input_token_count],['ID 哈希格式',input.hash_format],['SHA-256',input.sha256||'未记录，无法据此确认同一前缀'],
       ['多份 ID 冲突',input.mismatch],['最大生成长度',x.max_new_tokens],['每批并发',x.concurrency],['计划次数',x.num_runs],
-      ['Quant 运行',x.quant_runs],['Ref 运行',x.ref_runs],['Quant 生成参数',x.quant_generation_kwargs],['Ref 生成参数',x.ref_generation_kwargs]])}
+      ['Quant 运行',x.quant_runs],['Ref 运行',x.ref_runs],['Quant 首批',batchInfo(x.quant_first_batch)],['Ref 首批',batchInfo(x.ref_first_batch)],
+      ['Quant 生成参数',x.quant_generation_kwargs],['Ref 生成参数',x.ref_generation_kwargs]])}
       ${o.prompt?`<h3>归档输入</h3><pre class="input-preview">${esc(o.prompt)}</pre>`:''}</div>
       ${architecture(ev.ref,'Ref · 模型配置')+architecture(ev.quant,'Quant · 模型配置')}</div>
     ${R.sampling_traces?.length?'<details><summary>按运行查看分数变化</summary><div id="trace-evidence"></div></details>':''}`;

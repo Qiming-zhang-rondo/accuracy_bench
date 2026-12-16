@@ -301,6 +301,9 @@ def _boundary_evidence(boundary, execution):
         if actual and actual[0].get("generation_config"):
             # Only supplied kwargs, not parameters inherited from model defaults.
             execution[side + "_generation_kwargs"] = actual[0]["generation_config"]
+        if actual and actual[0].get("decode_stats"):
+            # Batch statistics repeat on each row. Show one batch, never sum across rows.
+            execution[side + "_first_batch"] = actual[0]["decode_stats"]
         rows.extend(r.get("input_evidence", {}) for r in actual)
     return _common_input(rows)
 

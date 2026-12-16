@@ -1,4 +1,4 @@
-"""CPU checks for the DeepSeek-V4.1 Flash full-prefix text adapter."""
+"""CPU checks for DeepSeek-V4.1 Flash prefix replay and incremental generation."""
 
 import pytest
 import torch
@@ -110,6 +110,20 @@ def test_candidate_filter_pins_last_visible_block():
     assert ids.tolist() == [[[2, 0], [0, -1]]]
 
 
+@torch.inference_mode()
+def test_masked_future_columns_cannot_change_tied_index_keys_or_candidates():
+    model = _model(dtype=torch.bfloat16)
+    source = model.model.layers[3].self_attn
+    source.indexer.weights_proj.weight.zero_()  # make every visible score equal
+    x = torch.randn(1, 12, 16, dtype=torch.bfloat16)
+    for length in (7, 12):
+        state = {}
+        source(x[:, :length], state)
+        assert state["index_ids"][0, 0].tolist() == [0, -1]
+        assert state["index_ids"][0, 6].tolist() == [0, 1]
+        assert state["candidate_blocks"][0, 6].tolist() == [3, 0]
+
+
 @pytest.mark.parametrize("engram", [False, True])
 def test_prefix_causality_state_snapshot_and_repeatable_replay(engram):
     model = _model(**(ENGRAM if engram else {}))
@@ -136,12 +150,77 @@ def test_prefix_causality_state_snapshot_and_repeatable_replay(engram):
     torch.testing.assert_close(model.lm_head(model.model.norm(h)), full)
     with pytest.raises(ValueError, match="preceding state"):
         model.model.layers[2](hidden, input_ids=ids)
-    with pytest.raises(ValueError, match="use_cache=False"):
-        model(ids, use_cache=True)
+    torch.testing.assert_close(model(ids, use_cache=True).logits, full)
     with pytest.raises(ValueError, match="unpadded"):
         model(ids, attention_mask=torch.zeros_like(ids))
     with pytest.raises(ValueError, match="image"):
         model(torch.tensor([[39]]))
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("prompt,window", [(1, 4), (5, 3), (6, 1)])
+def test_cached_decode_matches_every_full_prefix(prompt, window):
+    # Exercise empty, partial and complete 2:1 groups, 1:1 cross-layer
+    # candidates (pruning starts at five keys), and multiple ring wraps.
+    model = _model(**ENGRAM, sliding_window=window,
+                   rope_scaling=dict(rope_type="yarn", original_max_position_embeddings=4096,
+                                     factor=4, beta_fast=32, beta_slow=1))
+    ids = torch.tensor([[1, 8, 11, 3, 5, 13, 2, 6, 7, 12, 10, 20],
+                        [3, 4, 1, 16, 9, 2, 19, 5, 8, 21, 14, 7]])
+    expected = [model(ids[:, :n], use_cache=False, logits_to_keep=0 if n == prompt else 1).logits
+                for n in range(prompt, ids.size(1) + 1)]
+    layer = model.model.layers[1]
+    lengths = {m: [] for m in (layer.self_attn.q_a_proj, layer.self_attn.compressor.kv_proj,
+                               layer.engram.embed, layer.self_attn.indexer.wk)}
+    for m in lengths:
+        m.register_forward_pre_hook(lambda mod, args: lengths[mod].append(args[0].size(1)))
+    cache, start = None, 0
+    for n, reference in enumerate(expected, prompt):
+        out = model(ids[:, start:n], attention_mask=torch.ones_like(ids[:, :n]),
+                    position_ids=torch.arange(start, n)[None], use_cache=True, past_key_values=cache)
+        torch.testing.assert_close(out.logits, reference, atol=1e-5, rtol=1e-4)
+        cache = out.to_tuple()[1]  # past_key_values or cache, depending on Transformers
+        assert cache.get_seq_length() == n
+        assert all(s["window_kv"].shape == (2, window, 8) for s in cache.layers.values())
+        assert cache.layers[1]["engram_tail"].shape == (2, 2)
+        assert ("partial" in cache.layers[1]) == bool(n % 2)
+        assert "compressed_kv" not in cache.layers[2]  # consumes layer 1's keys in place
+        assert "index_key" not in cache.layers[4]  # new query indexer, shared layer 3 keys
+        start = n
+    assert sum(lengths.pop(layer.self_attn.indexer.wk)) == ids.size(1) // 2
+    for calls in lengths.values():
+        assert calls == [prompt] + [1] * (ids.size(1) - prompt)
+
+
+@torch.inference_mode()
+def test_generate_decodes_one_token_per_step_and_restarts():
+    model = _model(**ENGRAM)
+    ids = torch.tensor([[4, 8, 7, 3, 2]])
+    kwargs = dict(max_new_tokens=4, suppress_tokens=[39], do_sample=False)
+    reference = model.generate(ids, use_cache=False, **kwargs)
+    lengths = []
+    model.model.embed_tokens.register_forward_pre_hook(lambda _, args: lengths.append(args[0].size(1)))
+    for _ in range(2):
+        torch.testing.assert_close(model.generate(ids, **kwargs), reference)
+    assert lengths == [5, 1, 1, 1] * 2
+
+
+def test_pp_mirrors_only_newly_completed_groups():
+    from accuracy_checker.deepseek_v41 import _Context
+    context, slot = _Context(), {}
+    attn = _model().model.layers[2].self_attn
+    # An indexed CPU target exercises the device change path on CPU-only CI.
+    target = torch.device("cpu:1")
+    history = torch.randn(2, 6, 8)
+    for start, end in [(0, 5), (5, 6), (6, 7), (7, 8)]:
+        rows = history[:, :end // 2]
+        context.tensors = {"compressed_kv": rows, "index_key": rows + 1,
+                           "index_ids": torch.zeros(2, end - start, 2, dtype=torch.int32)}
+        view = context.for_layer(attn, target, slot, start)
+        torch.testing.assert_close(view["compressed_kv"], rows)
+        torch.testing.assert_close(view["index_key"], rows + 1)
+        assert view["index_ids"].size(1) == end - start
+        assert set(slot) == {"compressed_kv", "index_key"}
 
 
 def test_moe_gate_bias_selects_only_and_weight_inside_swiglu():
@@ -230,6 +309,9 @@ def test_native_layout_and_lazy_indexed_skeleton(tmp_path):
     assert all(not p.is_meta for p in lazy.parameters())
     ids = torch.tensor([[1, 2, 17, 24]])
     torch.testing.assert_close(lazy(ids).logits, model(ids).logits)
+    prefix = lazy(ids[:, :3], use_cache=True)
+    step = lazy(ids[:, 3:], use_cache=True, past_key_values=prefix.to_tuple()[1])
+    torch.testing.assert_close(step.logits, model(ids).logits[:, -1:], atol=1e-5, rtol=1e-4)
 
 
 def test_streamed_descriptor_activation_qdq_and_shared_path(tmp_path):

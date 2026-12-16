@@ -30,12 +30,14 @@ import json
 import os
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 
+from .text_adapters import generation_uses_cache
 from .model_loader import (
     create_model_skeleton,
     dequantize_weight_static,
@@ -1739,6 +1741,52 @@ def _seed_hf_generation(generation_config):
     return seed
 
 
+@contextmanager
+def _observe_decode(model, adapter, use_cache):
+    """Observe actual HF forward shapes. Never retain a cache or read device data."""
+    stats = {}
+    if not adapter and getattr(getattr(model, "config", None), "model_type", None) not in (
+            "kimi_k3", "kimi_linear"):
+        yield stats
+        return
+
+    def observe(module, args, kwargs, output):
+        ids = kwargs.get("input_ids")
+        if ids is None:
+            ids = args[0] if args else kwargs.get("inputs_embeds")
+        if ids is None:
+            return
+        n = ids.shape[1]
+        incoming = kwargs.get("past_key_values")
+        if incoming is None:
+            incoming = kwargs.get("cache")
+        if not stats:
+            stats.update(prefill_tokens=n, decode_steps=0, cached_steps=0)
+        else:
+            stats["decode_steps"] += 1
+            stats["cached_steps"] += int(incoming is not None)
+            stats["min_decode_tokens"] = min(stats.get("min_decode_tokens", n), n)
+            stats["max_decode_tokens"] = max(stats.get("max_decode_tokens", n), n)
+        if adapter and use_cache:
+            state = getattr(output, "past_key_values", None)
+            if state is None:
+                state = getattr(output, "cache", None)
+            expected = stats["prefill_tokens"] + stats["decode_steps"]
+            if (state is None or state.get_seq_length() != expected
+                    or (stats["decode_steps"] and (n != 1 or incoming is not state))):
+                raise RuntimeError("Boundary incremental decoding lost the prefix cache")
+
+    handle = model.register_forward_hook(observe, with_kwargs=True)
+    try:
+        yield stats
+    finally:
+        handle.remove()
+    if stats:
+        logger.info("  [cache] use_cache=%s prefill=%d decode_steps=%d cached_steps=%d "
+                    "max_decode_tokens=%s", use_cache, stats["prefill_tokens"],
+                    stats["decode_steps"], stats["cached_steps"], stats.get("max_decode_tokens", "n/a"))
+
+
 def _hf_generate_conversation_batch(model, tokenizer, messages, request_tools, thinking,
                                     max_new_tokens, first_device, conv_idx, batch_size,
                                     run_offset, chat_template_mode="auto",
@@ -1788,10 +1836,13 @@ def _hf_generate_conversation_batch(model, tokenizer, messages, request_tools, t
         from transformers import LogitsProcessorList
         from .generation_progress import GenerationProgressProcessor
         progress = GenerationProgressProcessor(input_ids.shape[1], logger=logger)
-        with trace_sampling(model, tokenizer, sampling_trace_steps, batch_size) as trace:
+        adapter = getattr(model, "_acc_text_adapter", None)
+        use_cache = generation_uses_cache(adapter)
+        with _observe_decode(model, adapter, use_cache) as stats, \
+                trace_sampling(model, tokenizer, sampling_trace_steps, batch_size) as trace:
             output = model.generate(batched_ids, attention_mask=attention_mask,
                                     max_new_tokens=max_new_tokens,
-                                    use_cache=not getattr(model, "_acc_full_prefix", False),
+                                    use_cache=use_cache,
                                     return_dict_in_generate=True,
                                     logits_processor=LogitsProcessorList([progress]),
                                     **sampling_kwargs)
@@ -1819,7 +1870,8 @@ def _hf_generate_conversation_batch(model, tokenizer, messages, request_tools, t
             "input_evidence": identity,
             "output_tokens": len(new_tokens), "batch_time": gen_time, "time": gen_time,
             "thinking_truncated": decoded["thinking_truncated"],
-            "generation_config": {**sampling_kwargs, "seed": seed},
+            "generation_config": {**sampling_kwargs, "seed": seed, "use_cache": use_cache},
+            **({"decode_stats": stats} if stats else {}),
             **({"sampling_trace": traces[batch_idx]} if traces is not None else {}),
         })
     return results
@@ -1906,7 +1958,7 @@ def _hf_replay_logits(model, input_ids, positions, first_device, verbose=True,
             ids.shape[1], pos if len(pos) <= 12 else f"{pos[:6]}...{pos[-3:]}",
         )
     iquest = getattr(getattr(model, "config", None), "model_type", None) == "iquest_q1"
-    sparse_projection = iquest or getattr(model, "_acc_full_prefix", False)
+    sparse_projection = iquest or bool(getattr(model, "_acc_text_adapter", None))
     with torch.no_grad():
         if sparse_projection:
             # Project only the recorded rows into the 160K vocabulary. Keep
@@ -2042,7 +2094,9 @@ def hf_inference_check(
     if adapter:
         if prefill_parallel != "pp":
             raise ValueError(f"{NAMES[adapter]} Boundary supports PP only")
-        logger.info("  %s · 文本主干 PP，按需读取专家，逐步重算前缀，use_cache=False", NAMES[adapter])
+        strategy = ("单次定点回放" if replay_input_ids is not None else
+                    "增量解码" if generation_uses_cache(adapter) else "完整前缀对照")
+        logger.info("  %s · 文本主干 PP，按需读取专家，%s", NAMES[adapter], strategy)
         tokenizer = None if replay_input_ids is not None else _hf_load_tokenizer(model_path, verbose)
         model = load_text_backbone(model_path, torch_dtype, device_list, expert_chunk_size, verbose)
     else:
@@ -2121,12 +2175,20 @@ def _load_standard_hf_backbone(
 
     _hf_log_header(model_path, device_list, dtype, use_cpu_dequant, verbose)
 
+    # K3 imports both chunk and single-token FLA kernels in the HF module.
+    # Select the portable recurrence before importing remote code on Ascend.
+    from .kimi_fla_shim import ensure_kimi_torch_import_path
+    portable_k3 = ensure_kimi_torch_import_path("auto", device_list, None, [model_path])
+
     # ---- Step 1: tokenizer ----
     tokenizer = _hf_load_tokenizer(model_path, verbose)
 
     # ---- Step 2: 创建骨架 ----
     model, is_quant, use_streaming = _hf_create_skeleton(
         model_path, torch_dtype, verbose)
+    if portable_k3:
+        from .model_loader import _force_kimi_eager_attention
+        _force_kimi_eager_attention(model)
 
     # ---- Step 3: 多卡分布骨架 (先于反量化!) ----
     if verbose:
@@ -2196,7 +2258,7 @@ def _interactive_generate_one(model, tokenizer, first_device,
             input_ids,
             max_new_tokens=max_new_tokens,
             do_sample=False,
-            use_cache=not getattr(model, "_acc_full_prefix", False),
+            use_cache=generation_uses_cache(getattr(model, "_acc_text_adapter", None)),
         )
         gen_time = time.time() - t0
 

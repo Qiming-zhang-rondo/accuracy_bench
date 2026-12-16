@@ -392,6 +392,7 @@ def _summarize_transformers_runs(
             "input_tokens": output.get("input_tokens"),
             **({"input_evidence": output["input_evidence"]} if "input_evidence" in output else {}),
             **({"generation_config": output["generation_config"]} if "generation_config" in output else {}),
+            **({"decode_stats": output["decode_stats"]} if "decode_stats" in output else {}),
             "output_tokens": output.get("output_tokens"),
             "batch_time": output.get("batch_time", output.get("time")),
             "detect": detected,
@@ -684,7 +685,7 @@ def run_boundary(
         "generation_config": {
             "do_sample": _request_uses_sampling(framework_gen_config),
             **(framework_gen_config or {}),
-            "use_cache": True,
+            "use_cache": captured is None,
         },
         "framework_gen_config": framework_gen_config,
         "request_model": request_payload.get("model"),
@@ -692,17 +693,16 @@ def run_boundary(
                              if messages else ""),
     }
     from .model_loader import _read_raw_model_config
-    from .text_adapters import text_adapter, NAMES
+    from .text_adapters import generation_uses_cache, text_adapter, NAMES
     adapter = text_adapter(_read_raw_model_config(quant_model_path)) if quant_model_path else None
     if adapter:
         evidence["resident_experts"] = False
-        evidence["generation_config"]["use_cache"] = False
+        evidence["generation_config"]["use_cache"] = captured is None and generation_uses_cache(adapter)
         evidence["text_adapter"] = adapter
-        limitations.append(f"{NAMES[adapter]} 使用独立文本主干，按需读取专家并重算完整前缀。"
+        limitations.append(f"{NAMES[adapter]} 使用独立文本主干，按需读取专家。"
                            "未模拟部署侧激活量化、KV 缓存量化、多模态或投机解码。")
     if quant_model_path and _read_raw_model_config(quant_model_path).get("model_type") == "iquest_q1":
         evidence["resident_experts"] = False
-        evidence["generation_config"]["use_cache"] = captured is None
         limitations.append("IQuest-Q1 使用反量化权重；若部署端启用 A8、C8 或 MTP，"
                            "对应特性也可能导致与主模型参考路径的差异。")
 

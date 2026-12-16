@@ -46,7 +46,8 @@ python3 run_accuracy_check.py --mode l1 --model_type deepseek_v41 \
 
 - [DeepSeek-V4.1 Flash / 1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/main/config.json) 使用 `deepseek_v41`。文本主干按层处理 Engram、mHC、滑窗、压缩 KV、索引及候选块复用。依赖本地 tokenizer 文件。结构图只展示主干层。
 - [Kimi-K3.1-Pro](https://huggingface.co/moonshotai/Kimi-K3.1-Pro/blob/main/config.json) 使用 `kimi_k31`。按配置切换 KDA 和 Gated DSA，保留 AttnRes 和 LatentMoE。官方分词器需 `tiktoken`、`tiktoken.model`、`tokenization_kimi.py` 和结构化输入所需的 `encoding_k3.py`。官方 Python 编码器只接受已核对的文件摘要。
-- 两者的 L1 / full 使用 `grouped_dual`、PP 和 `dequantize`。L2 需要新版 L1 保存的层入口状态。仅支持无 padding 的纯文本。Boundary 支持原始 ID 定点重放和生成。生成为保证跨层状态一致，关闭增量 KV cache 并逐步重算完整前缀，长生成较慢。当前未覆盖多模态、草稿模型、专用 TP 或部署缓存量化。
+- 两者的 L1 / full 使用 `grouped_dual`、PP 和 `dequantize`。L2 需要新版 L1 保存的层入口状态。仅支持无 padding 的纯文本。Boundary 支持原始 ID 定点重放和生成。生成时默认缓存各层状态，每批先处理完整输入，再逐个 token 解码。V4.1 复用滑窗、压缩 KV、索引和 Engram 历史，K3.1 复用 KDA 卷积与递归状态、DSA 的索引键和 K/V。专家仍按需读取。当前未覆盖多模态、草稿模型、专用 TP 或部署缓存量化。
+- 两种新模型可在 Boundary 命令前加 `ACC_BENCH_FULL_PREFIX=1` 逐步重算完整前缀，作为数值对照。查看日志 `[cache]` 或报告的“输入与复现”。例如生成 4 个 token，首个由 prefill 给出，另 3 步应看到 `decode_steps=3 cached_steps=3 max_decode_tokens=1`。只有一个输出 token 时没有 decode 步。偶现问题的定点回放仍只做一次无缓存前向。
 - 已验证官方配置、权重索引、分词器、CPU 小模型和部分实际权重。整包 NPU 性能、客户转换包和部署 logits 对齐需要另行实测。
 
 ## IQuest-Q1 主模型
