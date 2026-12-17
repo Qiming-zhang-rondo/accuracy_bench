@@ -332,7 +332,10 @@ def _check_quant_config_consistency(quant_path, quant_keys) -> CheckItem:
     suffixes = _SCALE_SUFFIXES
     if config.get("model_type") == "iquest_q1":
         suffixes += _IQUEST_EXPERT_SCALES
-    has_scales = any(k.endswith(suffixes) for k in quant_keys)
+    has_scales = any(
+        k.endswith(suffixes) or (".ple.ple_embedding.ngram_embedding." in k and k.endswith(".scale"))
+        for k in quant_keys
+    )
     # 描述里的量化类型分布
     declared_types = {}
     if desc:
@@ -559,6 +562,32 @@ def run_l0_sanity(
     quant_wm = _load_weight_map(quant_model_path, quant_index)
     quant_config = _load_config(quant_model_path)
 
+    config_keys = quant_keys
+    if quant_config.get("model_type") in {"qwen4_exp", "qwen4_exp_text"}:
+        # The PLE table can span tens of GB. Never pass its payload or scales
+        # through generic tensor.float() sampling. Check logical shapes instead.
+        from safetensors import SafetensorError
+        from .qwen4_ple_table import probe_ple_tables
+
+        def ple_files(path, keys, wm):
+            single = _single_shard_file(path)
+            return {k: wm.get(k) or single for k in keys if ".ple.ple_embedding.ngram_embedding." in k}
+
+        ref_ple = ple_files(ref_model_path, ref_keys, ref_wm)
+        quant_ple = ple_files(quant_model_path, quant_keys, quant_wm)
+        if ref_ple or quant_ple:
+            ref_keys = [k for k in ref_keys if k not in ref_ple]
+            quant_keys = [k for k in quant_keys if k not in quant_ple]
+            try:
+                ref_shapes = probe_ple_tables(ref_model_path, ref_ple)
+                quant_shapes = probe_ple_tables(quant_model_path, quant_ple)
+                if ref_shapes != quant_shapes:
+                    raise ValueError(f"PLE table mismatch: ref={ref_shapes}, quant={quant_shapes}")
+                checks.append(CheckItem("qwen4_ple_tables", CHECK_PASS,
+                                        f"{len(ref_shapes)} PLE tables, layouts and shard edge rows checked"))
+            except (SafetensorError, ValueError, KeyError, TypeError, IndexError, OSError, RuntimeError) as exc:
+                checks.append(CheckItem("qwen4_ple_tables", CHECK_FAIL, str(exc)))
+
     # ---- 1. key 完整性 ----
     checks.append(_check_key_completeness(ref_model_path, quant_model_path, ref_keys, quant_keys,
                                           model_type=quant_config.get("model_type")))
@@ -568,7 +597,7 @@ def run_l0_sanity(
                                       model_type=quant_config.get("model_type")))
 
     # ---- 3. 量化配置一致性 ----
-    checks.append(_check_quant_config_consistency(quant_model_path, quant_keys))
+    checks.append(_check_quant_config_consistency(quant_model_path, config_keys))
 
     # ---- 4. NaN/Inf 抽样 (ref + quant) ----
     checks.append(_check_nan_inf_sampling(ref_model_path, ref_keys, ref_wm, max_nan_samples, "ref"))

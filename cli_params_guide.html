@@ -542,10 +542,10 @@
               <span class="hint">这些层必须已有 L1 hidden-state cache；留空时自动发现当前模型与 Prompt 可用的缓存层。</span>
             </div>
             <div id="mlaFineField" class="hidden" aria-hidden="true">
-              <label for="mlaFine">MLA attention 诊断粒度</label>
+              <label for="mlaFine">L2 子图诊断粒度</label>
               <select id="mlaFine">
-                <option value="fine">细粒度 · 默认，输出大小子图</option>
-                <option value="coarse">粗粒度 · 仅 self_attn</option>
+                <option value="fine">细粒度 · 默认，拆分主要子图与内部算子</option>
+                <option value="coarse">粗粒度 · 只看主要子图</option>
               </select>
             </div>
             <div class="wide" id="rotationMatrixField">
@@ -804,7 +804,7 @@
             <tr><td><code>--cache_top_k</code></td><td>0</td><td>保存 cos_sim 最低的 N 层输入供 L2 使用。</td></tr>
             <tr><td><code>--l1_target_layers</code></td><td>空</td><td>L1 只报告指定层，但仍从第 0 层 forward 以保持真实上下文。</td></tr>
             <tr><td><code>--rotation_matrix</code></td><td>空</td><td>QuaRot 等旋转量化且 R 未融合时提供；普通非旋转 W8A8 不需要。</td></tr>
-            <tr><td><code>--mla_fine</code> / <code>--no_mla_fine</code></td><td>开启</td><td>控制 L2 MLA attention 的细粒度拆分。</td></tr>
+            <tr><td><code>--mla_fine</code> / <code>--no_mla_fine</code></td><td>开启</td><td>控制 L2 的细粒度拆分。Qwen3.8 默认单独对比 <code>ple.ple_embedding</code> 查表输出及整个 <code>ple</code>。</td></tr>
             <tr><td><code>--activation_profile</code></td><td>false</td><td>L1 / full 按层记录原生激活的峰值、位置、离群通道命中率和分块热力图。独立于激活伪量化。</td></tr>
             <tr><td><code>--activation_quant</code></td><td>false</td><td>在 L1 quant 侧启用 descriptor 驱动的激活伪量化，L2 也可用来指定开启；ref 始终保持原始精度。</td></tr>
             <tr><td><code>--l2_activation_quant</code></td><td>auto</td><td>L2 继承新缓存设置；旧缓存需按 L1 原设置明确选择 on 或 off。</td></tr>
@@ -1128,11 +1128,13 @@
         if (mode === "boundary") {
           var note = replay ? "偶现回放对齐相同位置的分数，不执行采样。" : "必现生成可开启采样追踪，核对 LM Head 和温度缩放前后的分数。";
           if (nativeTextModel(type)) note += replay ? "整段前缀一次回放，不启用 KV cache。" : "默认启用增量缓存，首轮处理完整输入，之后每步只计算一个新 token。未模拟部署侧 KV 量化。";
+          if (type === "qwen4_exp") note += "PLE 词表自动识别浮点、INT8_SYM、MXFP8 和全局 scale 的 FP8，按需读取行。";
           return prefix + note;
         }
+        if (mode === "l2" && type === "qwen4_exp") return "L2 读取同输入的 L1 缓存。用细粒度分别替换 PLE 查表输出和整个 PLE，查看各自的误差恢复率。";
         if (mode === "l2") return prefix + "L2 读取同输入的 L1 缓存。激活热力图需在 L1 或 full 时采集。";
         if (nativeTextModel(type)) prefix += "grouped_dual · dequantize。";
-        else if (type === "qwen4_exp") prefix = "仅文本 · TP 只并行 QSA indexer。";
+        else if (type === "qwen4_exp") prefix = "仅文本 · TP 只并行 QSA indexer。PLE 自动识别浮点、INT8_SYM、MXFP8 和全局 scale 的 FP8，无需开启激活伪量化。";
         else if (type === "glm_moe_dsa" || type === "deepseek_v4") prefix = "TP 仅加速长 prefill，层仍按 PP 放置。";
         else if (type !== "auto") prefix = "按层分片 PP。";
         return prefix + "可开启逐层激活诊断，报告展示实际捕获的投影输入、FFN / MoE 输入和层输出。";
@@ -1609,7 +1611,7 @@
             "ok"
           );
           addStatus("cache 目录：" + (el.cacheDir.value.trim() || "./.acc_cache"), "ok");
-          addStatus("MLA 诊断：" + (el.mlaFine.value === "fine" ? "细粒度" : "粗粒度"), "ok");
+          addStatus("子图诊断：" + (el.mlaFine.value === "fine" ? "细粒度" : "粗粒度"), "ok");
         } else if (mode === "boundary") {
           addStatus("Boundary 仅运行纯 Transformers，不会调用部署框架", "ok");
           if (el.boundaryIssueMode.value === "intermittent") {

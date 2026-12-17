@@ -7,6 +7,8 @@ hf = pytest.importorskip('transformers.models.qwen4_exp.modeling_qwen4_exp')
 from tests.test_qwen4_exp import checkpoint
 from accuracy_checker import qwen4_tp as tp
 
+COMPRESSION_API = hasattr(hf, "prepare_compression_groups") and hasattr(hf, "select_compression_indices")
+
 
 @pytest.fixture(autouse=True)
 def reset_runtime():
@@ -27,6 +29,8 @@ def data(model, length, dtype, padding=False):
         mask[1, :, :, -2:] = False  # right padding
         if length > 3:
             mask[1, :, :, 3] = False  # non-contiguous key-valid list
+    if COMPRESSION_API:
+        mask = hf.create_compression_mask(model.config, h, mask[:, 0, -1])
     return idx, h, pe, mask
 
 
@@ -36,12 +40,17 @@ def data(model, length, dtype, padding=False):
 def test_qsa_mask_exact(checkpoint, dtype, length, block, padding, boolean):
     _, model = checkpoint
     idx, h, pe, mask = data(model, length, dtype, padding)
-    if not boolean:
+    if COMPRESSION_API:
+        mask = mask.to(torch.int64 if boolean else torch.int32)
+    elif not boolean:
         mask = torch.where(mask, torch.tensor(0, dtype=dtype), torch.finfo(dtype).min)
     with torch.no_grad():
         expected = idx(h, pe, mask, None)
         tp.install_query_parallel('tp', [['cpu', 'cpu:0', 'cpu:1']], query_block=block, min_tokens=1)
-        actual = idx(h, pe, mask, None)
+        with patch.object(tp, "_query_parallel_indices", wraps=tp._query_parallel_indices) as parallel:
+            actual = idx(h, pe, mask, None)
+            parallel.assert_called_once()
+    assert actual.dtype == expected.dtype
     assert torch.equal(actual, expected)
 
 
@@ -49,6 +58,23 @@ def test_ties_and_chunked_prefill_cache(checkpoint):
     _, model = checkpoint
     idx, h, pe, mask = data(model, 13, torch.float32)
     idx.index_qk_proj.weight.data.zero_()
+    if COMPRESSION_API:
+        # The first half of the third group, plus its RoPE, survives the split.
+        from transformers import DynamicCache
+        ref_cache = DynamicCache(config=model.config)
+        tp_cache = DynamicCache(config=model.config)
+        with torch.no_grad():
+            for cache in (ref_cache, tp_cache):
+                idx(h[:, :5], tuple(p[:, :5] for p in pe), mask[:, :6], cache=cache)
+            remaining = tuple(p[:, 5:] for p in pe)
+            expected = idx(h[:, 5:], remaining, mask, cache=ref_cache)
+            tp.install_query_parallel('tp', [['cpu', 'cpu:0']], query_block=3, min_tokens=1)
+            with patch.object(tp_cache, "update_compressed_states", wraps=tp_cache.update_compressed_states) as update:
+                actual = idx(h[:, 5:], remaining, mask, cache=tp_cache)
+                update.assert_called_once()
+        assert torch.equal(actual, expected)
+        torch.testing.assert_close(ref_cache.get_compression_tail(1), tp_cache.get_compression_tail(1))
+        return
     # Simulate a preceding cached prefix; each runtime updates once.
     class Cache:
         def __init__(self):
@@ -68,13 +94,19 @@ def test_ties_and_chunked_prefill_cache(checkpoint):
 def test_custom_mask_single_device_and_decode_fall_back(checkpoint):
     _, model = checkpoint
     idx, h, pe, mask = data(model, 8, torch.float32)
-    mask[0, 0, 4, 0] = False  # not a shared key-padding rule
+    if COMPRESSION_API:
+        # Packed masks are rank one. Only HF may interpret their boundaries.
+        h, pe, mask = h[:1], tuple(p[:1] for p in pe), mask[0]
+        decode_mask = mask[:2]
+    else:
+        mask[0, 0, 4, 0] = False  # not a shared key-padding rule
+        decode_mask = mask[:, :, :1, :1]
     with torch.no_grad():
         expected = idx(h, pe, mask, None)
         tp.install_query_parallel('tp', [['cpu', 'cpu:0']], min_tokens=1)
         with patch.object(tp, '_query_parallel_indices', side_effect=AssertionError('must fall back')):
             assert torch.equal(idx(h, pe, mask, None), expected)
-            idx(h[:, :1], tuple(p[:, :1] for p in pe), mask[:, :, :1, :1], None)
+            idx(h[:, :1], tuple(p[:, :1] for p in pe), decode_mask, None)
         tp.install_query_parallel('tp', [['cpu']], min_tokens=1)
         with patch.object(tp, '_query_parallel_indices', side_effect=AssertionError('single device')):
             assert torch.equal(idx(h, pe, mask, None), expected)
@@ -95,9 +127,12 @@ def test_transport_and_sync_are_per_device_not_per_query(checkpoint):
     assert len(q_moves) == 5
     assert all(shape[1] <= 4 for shape in q_moves)
     assert all(dtype != torch.float32 for _, dtype, _ in moves)
-    # Two batches of compressed keys, once on each worker, plus int32 ID metadata.
-    k_moves = [(shape, device) for shape, dtype, device in moves if len(shape) == 2 and dtype == torch.bfloat16]
-    assert len(k_moves) == 4
+    # Legacy HF stores variable-length per-sample groups. Modern HF keeps
+    # both samples in one tensor, plus one compact count vector per sample.
+    k_moves = [shape for shape, dtype, _ in moves if len(shape) < 4 and dtype == torch.bfloat16]
+    assert len(k_moves) == (2 if COMPRESSION_API else 4)
+    if COMPRESSION_API:
+        assert [shape for shape, dtype, _ in moves if dtype == mask.dtype] == [(2, 20)] * 2
     assert len(syncs) == 5  # owner readiness + 2 workers + gather + final mask
 
 
@@ -114,14 +149,17 @@ def test_round_robin_assignments_bounded():
 def test_model_logits_and_decode_with_tp_prefill(checkpoint):
     _, model = checkpoint
     ids = torch.tensor([[3, 4, 7, 2, 8, 9, 5]])
+    cache_key = "cache" if COMPRESSION_API else "past_key_values"
     with torch.no_grad():
         expected = model(ids, use_cache=False).logits
         ref = model(ids, use_cache=True)
-        expected_decode = model(torch.tensor([[6]]), past_key_values=ref.past_key_values).logits
+        expected_decode = model(torch.tensor([[6]]), **{cache_key: ref[cache_key]}).logits
         tp.install_query_parallel('tp', [['cpu', 'cpu:0']], query_block=3, min_tokens=1)
-        actual = model(ids, use_cache=False).logits
-        cached = model(ids, use_cache=True)
-        actual_decode = model(torch.tensor([[6]]), past_key_values=cached.past_key_values).logits
+        with patch.object(tp, "_query_parallel_indices", wraps=tp._query_parallel_indices) as parallel:
+            actual = model(ids, use_cache=False).logits
+            cached = model(ids, use_cache=True)
+            actual_decode = model(torch.tensor([[6]]), **{cache_key: cached[cache_key]}).logits
+            assert parallel.call_count == 2  # both prefills, no decode
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     torch.testing.assert_close(actual_decode, expected_decode, rtol=0, atol=0)
 

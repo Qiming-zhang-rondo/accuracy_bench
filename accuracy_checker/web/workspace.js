@@ -201,6 +201,7 @@ function renderEvidence(){
       ['来源',side.source],['模型类型',side.model_type],['文本类型',side.text_model_type],['层数',side.num_hidden_layers],['隐藏维度',side.hidden_size],
       ['词表',side.vocab_size],['注意力头',side.num_attention_heads],['KV 头',side.num_key_value_heads],
       ['专家',side.num_experts],['每 token 激活',side.num_experts_per_tok],['窗口',side.sliding_window],
+      ['PLE 层',side.ple_layers],['PLE 词表声明',side.ple_table_formats?.join(' / ')],
       ['Engram 层',side.engram_layer_ids],['KV 来源层',side.kv_source_layer_ids],['索引来源层',side.index_source_layer_ids],
       ['候选来源层',side.candidate_source_layer_id],['AttnRes 分块',side.attn_res_block_size],['mHC 路数',side.hc_mult],
       ['索引 Top-K',side.index_topk],['权重格式',side.weight_format],

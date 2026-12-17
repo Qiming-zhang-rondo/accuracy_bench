@@ -10,7 +10,7 @@ import bisect
 import hashlib
 import json
 import math
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import torch
@@ -194,9 +194,7 @@ def inspect_checkpoint(path, layer_idx, *, dtype=torch.bfloat16):
                 rows = math.ceil(int(sizes.sum()) / divisor) * divisor
                 checkpoint.table = MMapNGramEmbedding(reader, prefix + ".ngram_embedding",
                                                      (rows, embed_dim // heads), dtype)
-                checkpoint.table_metadata = [dict(start=a, end=b, filename=f, key=k,
-                                                  dtype=reader._get_sf(f).get_slice(k).get_dtype())
-                                             for a, b, f, k in checkpoint.table.parts]
+                checkpoint.table_metadata = [asdict(part) for part in checkpoint.table.parts]
         return checkpoint
     except Exception:
         checkpoint.close()
@@ -215,17 +213,35 @@ def audit_lookup(checkpoint, row_ids):
         raise ValueError("Cannot audit table with invalid hash metadata")
     actual = table(rows)
     expected = []
-    ends = [part[1] for part in table.parts]
+    ends = [part.end for part in table.parts]
     handles = {}
+
+    def handle(filename):
+        if filename not in handles:
+            handles[filename] = safe_open(str(Path(checkpoint.path) / filename), framework="pt", device="cpu")
+        return handles[filename]
+
     try:
         for row in rows.tolist():
             part = bisect.bisect_right(ends, row)
             if part >= len(table.parts) or row < 0:
                 raise IndexError("Audit row outside PLE table")
-            start, _, filename, key = table.parts[part]
-            if filename not in handles:
-                handles[filename] = safe_open(str(Path(checkpoint.path) / filename), framework="pt", device="cpu")
-            expected.append(handles[filename].get_slice(key)[row - start:row - start + 1].to(table.weight.dtype))
+            entry = table.parts[part]
+            index = row - entry.start
+            data = handle(entry.filename).get_slice(entry.key)[index:index + 1]
+            # Independent row/scale slicing and group expansion. Do not call
+            # the production decoder, even when the scale lives in another file.
+            if entry.quant_type == "FP8":
+                factor = handle(entry.scale_file).get_tensor(entry.scale_key).reshape(())
+                data = data.to(table.weight.dtype) * factor.to(table.weight.dtype)
+            elif entry.group_size:
+                factor = handle(entry.scale_file).get_slice(entry.scale_key)[index:index + 1]
+                if entry.quant_type == "W8A8_MXFP8":
+                    factor = torch.ldexp(torch.ones_like(factor, dtype=torch.float32), factor.int() - 127)
+                    if data.dtype == torch.uint8:
+                        data = data.view(torch.float8_e4m3fn)
+                data = (data.float().unflatten(1, (-1, entry.group_size)) * factor[..., None]).flatten(1)
+            expected.append(data.to(table.weight.dtype))
     finally:
         handles.clear()
     expected = torch.cat(expected) if expected else actual.clone()
@@ -278,6 +294,25 @@ def _sample_positions(length, limit, ids, eos_ids):
     return sorted(set(positions + candidates))
 
 
+def _check_sampled_export(ref_table, quant_table, ids):
+    """Reproduce ModelSlim rounding on sampled *source* rows only, in FP32."""
+    group = quant_table.group_size
+    source = ref_table.lookup(ids, torch.float32).unflatten(-1, (-1, group))
+    peak = source.abs().amax(dim=-1, keepdim=True)
+    if quant_table.quant_type == "INT8_SYM":
+        scale = (peak / 127).clamp_min(1e-12)
+        payload = (source / scale).round().clamp(-127, 127)
+    else:
+        # E4M3FN stores magnitudes up to 448; E8M0 stores biased exponents.
+        exponent = (peak.clamp_min(torch.finfo(torch.float32).tiny).log2().floor() - 8).clamp(-127, 127)
+        scale = torch.exp2(exponent)
+        payload = (source / scale).clamp(-448, 448).to(torch.float8_e4m3fn).float()
+    expected = (payload * scale).flatten(-2)
+    actual = quant_table.lookup(ids, torch.float32)
+    return dict(tensor_comparison(expected, actual), checked_rows=ids.numel(),
+                quant_type=quant_table.quant_type, group_size=group)
+
+
 def diagnose_pair(ref, quant, input_ids, *, max_positions=256, device="cpu"):
     if max_positions < 1:
         raise ValueError("max_positions must be positive")
@@ -293,6 +328,8 @@ def diagnose_pair(ref, quant, input_ids, *, max_positions=256, device="cpu"):
     for side, checkpoint in (("ref", ref), ("quant", quant)):
         report["checkpoints"][side] = dict(path=checkpoint.path, config={k: checkpoint.config.get(k) for k in CONTRACT_FIELDS},
                 issues=checkpoint.issues, table_parts=checkpoint.table_metadata,
+                table_quant_type=checkpoint.table.quant_type if checkpoint.table is not None else None,
+                table_group_size=checkpoint.table.group_size if checkpoint.table is not None else None,
                 buffers={k: dict(dtype=str(v.dtype), shape=list(v.shape), values=v.tolist())
                          for k, v in checkpoint.buffers.items()},
                 effective_buffers={k: dict(dtype=str(v.dtype), shape=list(v.shape), values=v.tolist())
@@ -362,7 +399,7 @@ def diagnose_pair(ref, quant, input_ids, *, max_positions=256, device="cpu"):
         # Keep independent scalar reads bounded: 64 actual rows + all shard ends.
         unique = selected.unique(sorted=True)
         sampled = unique[torch.linspace(0, unique.numel() - 1, min(64, unique.numel())).long()]
-        boundaries = [row for start, end, _, _ in checkpoint.table.parts for row in (start, end - 1)]
+        boundaries = [row for part in checkpoint.table.parts for row in (part.start, part.end - 1)]
         audit_rows = torch.cat([sampled, torch.tensor(boundaries, dtype=torch.long)]).unique()
         audit = audit_lookup(checkpoint, audit_rows)
         report["checks"][side + "_lookup_audit"] = audit
@@ -378,11 +415,25 @@ def diagnose_pair(ref, quant, input_ids, *, max_positions=256, device="cpu"):
     same_rows["checked_rows"] = common.numel()
     same_rows["row_ids"] = common.tolist()
     report["checks"]["same_row_table_values"] = same_rows
+    export_match = False
+    if (ref.table.quant_type == "FLOAT" and quant.table.quant_type in {"INT8_SYM", "W8A8_MXFP8"}
+            and report["checks"]["ngram_ids"]["equal"] and ref.table.shape == quant.table.shape):
+        selected_rows = hashes["ref"][:, positions].unique()
+        check = _check_sampled_export(ref.table, quant.table, selected_rows)
+        report["checks"]["sampled_export_replay"] = check
+        export_match = check["equal"]
+        if not export_match:
+            finding("PLE_EXPORT_DIFFERENCE", "按 ModelSlim 规则重新量化参考行后仍有差异，请核对源表、分片、分组和 scale。")
+    severity = "info" if export_match else "warning"
     if not same_rows["equal"]:
-        finding("TABLE_VALUE_DIFFERENCE", "相同行号读出的表值不同；可能是导出/表变换/量化，不直接判为读取 bug。")
+        finding("TABLE_VALUE_DIFFERENCE", "相同行号读出的表值不同，详见同行误差和量化回放。", severity)
     if not report["checks"]["sampled_lookup_outputs"]["equal"]:
-        finding("LOOKUP_OUTPUT_DIFFERENCE", "本次抽查位置的查表输出不一致；结合行号和同行表值检查定位。")
+        finding("LOOKUP_OUTPUT_DIFFERENCE", "抽查位置的查表输出不同，详见 sampled_lookup_outputs。", severity)
     if not any(item["severity"] != "info" for item in report["findings"]):
+        if export_match:
+            report["status"] = "SAMPLED_QUANTIZATION_MATCH"
+            report["next_step"] = "抽查行符合 ModelSlim 分组量化结果。查看查表相对误差，用 L2 单独替换 ple.ple_embedding 评估对层输出的影响。"
+            return report
         report["status"] = "RECOVERED_LOOKUP_ALIGNED" if ref.recovered_names or quant.recovered_names else "SAMPLED_LOOKUP_ALIGNED"
         report["next_step"] = "本次哈希和抽查查表结果一致。下一步给两边 PLE 同一 hidden state，定位投影、门控、卷积及后续层内误差；不是整层验收通过。"
     else:

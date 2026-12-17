@@ -52,6 +52,7 @@ from accuracy_checker.cache import (
     prompt_hash,
 )
 from accuracy_checker.model_structure import get_text_config, is_iquest_q1_layer, is_kimi_k3_layer
+from accuracy_checker.qwen4_exp import is_qwen4
 
 
 # 多旋转矩阵支持 (GLM-5 DSA QuaRot)
@@ -372,6 +373,9 @@ def _rotate_subgraph_output(
         - 其他: 直接整维 @ R
       - 不在 _MLA_SUBGRAPH_ROT_KEY 中 → 用 R1 (大子图, 如 self_attn 整体, mlp 子图)
     """
+    # The n-gram lookup is in table space even if its width equals hidden_size.
+    if subgraph_name == "ple.ple_embedding":
+        return ref_output, True
     # Not in MLA fine-grained dict: large sub-graph (self_attn, mlp.*)
     if subgraph_name not in _MLA_SUBGRAPH_ROT_KEY:
         if R1 is not None and ref_output.shape[-1] == R1.shape[0]:
@@ -569,15 +573,20 @@ def _classify_subgraph_quant_type(
         return "UNKNOWN"
 
     prefix = f"model.layers.{layer_idx}.{subgraph_name}."
+    suffixes = (".weight", ".routed_experts.w13_weight", ".routed_experts.w2_weight")
+    if subgraph_name in ("ple", "ple.ple_embedding"):
+        # Qwen4 exports can use the outer multimodal checkpoint path and
+        # declare INT8_SYM on table/shard.quant_type instead of .weight.
+        prefix = (prefix, f"model.language_model.layers.{layer_idx}.{subgraph_name}.")
+        suffixes += (".quant_type",)
     weight_types = {}
     for key, val in quant_desc.items():
         if not key.startswith(prefix):
             continue
-        if not key.endswith((".weight", ".routed_experts.w13_weight", ".routed_experts.w2_weight")):
+        if not key.endswith(suffixes):
             continue
         # Skip scale/offset/quant_bias sub-keys
-        op_path = key[len(prefix):]
-        weight_types[op_path] = val
+        weight_types[key] = val
 
     if not weight_types:
         return "UNKNOWN"
@@ -925,7 +934,8 @@ def _get_qwen3_5_moe_subgraph_names(layer: torch.nn.Module, mla_fine: bool) -> L
 def _get_qwen4_subgraph_names(layer: torch.nn.Module, mla_fine: bool) -> List[str]:
     names = _get_qwen3_5_moe_subgraph_names(layer, mla_fine)
     if getattr(layer, 'ple', None) is not None:
-        names.insert(0, 'ple')
+        # Patch the flattened lookup features before either key/value projection.
+        names[:0] = ['ple', 'ple.ple_embedding'] if mla_fine else ['ple']
     # The whole hyper-connection returns (read, bypass, injection). Existing
     # patch hooks replace only the first tuple element, so expose tensor-valued
     # projections instead of labelling that partial cut a whole-module patch.
@@ -1595,6 +1605,16 @@ def diagnose_layer(
     if model_type == 'auto':
         model_type = detect_model_type(quant_layer)
     subgraph_names = get_subgraph_names(model_type, quant_layer, mla_fine=mla_fine)
+    if "ple" in subgraph_names:
+        table = _resolve_path(quant_layer, "ple.ple_embedding.ngram_embedding")
+        table_type = getattr(table, "quant_type", None)
+        if table_type and _classify_subgraph_quant_type(
+            quant_desc, handle.layer_idx, "ple.ple_embedding"
+        ) == "UNKNOWN":
+            # Some checkpoints provide only tensor metadata. Never mutate the
+            # shared descriptor when diagnosing more than one candidate layer.
+            key = f"model.layers.{handle.layer_idx}.ple.ple_embedding.ngram_embedding.weight"
+            quant_desc = {**(quant_desc or {}), key: table_type}
 
     # --- Input ---
     # ref_hidden: original space (from V1 L1 cache)
@@ -1884,6 +1904,10 @@ def diagnose_layers(
             if expected_hidden is None:
                 logger.warning(f"  [SKIP] Layer {layer_idx}: cannot find hidden_size in config")
                 continue
+            if is_qwen4(config):
+                # L1 caches all hyper-connection streams flattened; only the
+                # final output mixer collapses them back to hidden_size.
+                expected_hidden *= config.hc_count
             ref_hidden_size = ref_hidden.shape[-1]
             if ref_hidden_size != expected_hidden:
                 logger.info(f"  [SKIP] Layer {layer_idx}: cache hidden_size={ref_hidden_size} "

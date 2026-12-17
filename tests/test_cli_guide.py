@@ -111,6 +111,9 @@ class TestCliGuide(unittest.TestCase):
                 assert(modelCapabilities(family, "boundary", true).includes("不执行采样"));
             }
             assert(supportsTP("deepseek_v4") && supportsTP("glm_moe_dsa"));
+            assert(modelCapabilities("qwen4_exp", "l1", false).includes("INT8_SYM"));
+            assert(modelCapabilities("qwen4_exp", "l2", false).includes("PLE 查表"));
+            assert(modelCapabilities("qwen4_exp", "boundary", true).includes("MXFP8"));
             assert(modelCapabilities("dspark", "l1", false).includes("不支持逐层激活诊断"));
         """
         subprocess.run(["node", "-e", helpers + checks], check=True)

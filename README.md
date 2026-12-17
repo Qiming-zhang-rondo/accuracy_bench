@@ -75,9 +75,12 @@ python3 run_accuracy_check.py --mode l1 --model_type iquest_q1 \
 CLI 可使用 `--model_type qwen4_exp`（或 `qwen3_8_flash_next`），参数页面也已提供该选项。
 
 - L1 推荐 `--compare_mode grouped_dual --prefill_parallel pp`，保留官方 GatedDeltaNet、QSA、PLE 和四路 hyper-connection 计算；最终 logits 先经过官方 `hyper_connection_mixer`。
-- PLE 大词表支持原始浮点及 `ngram_embedding.shard_N.weight` 分片，使用 safetensors mmap 按需读取行，不将整张词表复制到 NPU。表缺失、分片不全或不支持的 PLE 量化格式会报错。
+- PLE 大词表支持整表和 `ngram_embedding.shard_N.weight` 按行分片。L1、L2、full 和 Boundary 自动识别已有检查点，无需新增参数或打开 `--activation_quant`。工具用 safetensors mmap 只读取命中行及其 scale，在 CPU 反量化后将结果传给模型。日志 `[Qwen4 PLE]` 给出格式、分组和分片数。工具不修改或导出权重。
+  - ModelSlim `ple_quant_type: int8_sym` 对应 `INT8_SYM`，使用 I8 权重与同分片的 FP32 `.scale`，沿行宽分组，组长由两者形状推导。
+  - ModelSlim `ple_quant_type: mxfp8` 对应 `W8A8_MXFP8`，使用 E4M3FN 权重与同分片的 U8 `.weight_scale`，每 32 个元素共享一个 E8M0 指数。
+  - 也支持浮点 BF16/FP16/FP32，以及 E4M3FN 全表共用单个浮点 `ngram_embedding.weight_scale` 的 FP8 布局。缺少 scale、格式冲突、行数或组宽不匹配会报错。
 - PLE 的三个哈希 buffer 必须以精确 `int64` 参与计算。若导出存成 BF16 等浮点格式，工具根据当前 Transformers/config 重建整数，只有导出值逐项等于这些整数转换到同一导出 dtype 后的值时才在内存恢复；不使用浮点 `.long()` 近似恢复、不修改 checkpoint。原始 int64 与配置冲突、缺失、NaN/Inf 或无法验证的值会报错。L1/L2 同时校验 ref/quant 的 PLE 配置语义；Boundary 单模型也使用同一加载校验。日志会打印 `[Qwen4 PLE hash] ... restored exact int64 from config`。
-- L2 使用 L1 缓存中的原始 `input_ids`，重放 PLE/注意力/MoE；细粒度诊断包含 hyper-connection 的张量投影。不会将 QSA mask 当成 GLM indexer 的 top-k IDs 做 flip-rate 统计。
+- L2 使用 L1 缓存中的原始 `input_ids` 和全部 hyper-connection 流，重放 PLE、注意力和 MoE。默认细粒度可分别查看 `ple.ple_embedding`（查表输出）与 `ple`（含投影、门控、卷积）的 Patch Recovery，另包含 hyper-connection 的张量投影。验证 PLE 权重量化时建议关闭激活伪量化，当前 L2 不支持 Qwen4 路由专家的激活 QDQ。不会将 QSA mask 当成 GLM indexer 的 top-k IDs 做 flip-rate 统计。
 - Boundary 支持同一文本结构的生成/KV cache 与 captured-input logits replay。普通权重按 PP 分配；routed expert 沿用按需加载/反量化的小算子路径，**不是全部 BF16 expert 常驻**，不能视为部署性能基准。
 - `--prefill_parallel tp` 支持 **QSA indexer Query Parallel**：L1/full 使用各自 Ref/Quant 组，Boundary 使用 `--devices`。`--qwen4_query_block 64` 控制 round-robin query 分块；`--qwen4_tp_min_tokens 1024` 控制最小启用长度，两项均可在 HTML 设置。短输入、单卡、decode 保持官方路径；无法压缩为 causal + padding 的特殊 mask 也回退官方路径。
 - QSA 按可见 token 序列压缩 K（不能照搬 GLM），完整压缩块的 mean/norm/RoPE 只算一次，压缩 K 每个参与设备传输一次，Q 仅发给负责设备；原始 BF16/FP16 传输、目标卡 FP32 score。使用独立 worker/stream，不逐 query 同步；仅 gather int32 选择结果。每个 query 仍使用官方同长度 score vector 做 top-k，不改变 tie-breaking 或做近似筛选。
@@ -121,11 +124,12 @@ python3 diagnose_qwen4_ple.py \
 - 对**完整输入**计算哈希，不截断历史。查表默认均匀抽查最多 256 个位置，另加有上限的 EOS 邻近位置；`--max_positions` 可调整。另用独立单行切片校验生产 gather，覆盖所有分片的首尾行。报告明确记录抽查范围，不表示整个词表都校验过。
 - 原始 `buffer_*` 与恢复后的 `effective_buffer_*` 分开展示；跨 dtype 的原始值不会误报 PASS。`HASH_METADATA_RECOVERED` 表示经过上述严格校验后在内存重建；`HASH_METADATA_DIFFERENCE` / `HASH_ROW_DIFFERENCE` 表示有效参数/行号仍不一致，需核对配置。无法证明是配置整数的浮点导出时仍判无效，不猜测或借用另一模型的数据。
 - `LOOKUP_IMPLEMENTATION_DIFFERENCE`：生产分片 gather 与独立逐行读取不同。两种读取都依赖连续行分片约定，不能靠此证明导出时的分片编号正确。
+- 当 ref 为浮点表、quant 为上述两种 ModelSlim 格式时，`sampled_export_replay` 按分组规则对同一批参考行重新量化，在 FP32 比对解码值。`SAMPLED_QUANTIZATION_MATCH` 表示这些行的差异符合预计舍入，仍可从 `sampled_lookup_outputs.rel_l2` 查看实际损失。若结果不符，检查 `PLE_EXPORT_DIFFERENCE`。
 - `TABLE_VALUE_DIFFERENCE`：同一行号的 ref/quant 内容不同，不等同于读取 bug，也可能来自导出或表变换。`SAMPLED_LOOKUP_ALIGNED` 仅说明本次哈希和抽查查表一致；经过整数参数恢复后所有检查通过则显示 `RECOVERED_LOOKUP_ALIGNED`，不表示原始 BF16 参数本身是精确整数。
 - 本脚本**不执行 PLE 投影、门控、卷积或 activation QDQ**。若查表通过而 L1 仍异常，下一步用相同 hidden 检查 PLE 内部，尤其是开启 `--activation_quant AUTO` 时的描述文件和激活量化路径。
 
 终端显示摘要，JSON 保存具体 buffer 值、分片映射、差异位置和下一步建议。默认输出时间戳报告，
-手动指定 `--output` 会覆盖该报告文件。退出码 0 表示抽查对齐，1 表示发现差异/校验未完成，
+手动指定 `--output` 会覆盖该报告文件。退出码 0 表示抽查对齐或符合预期的分组量化结果，1 表示发现待核查差异或校验未完成，
 2 表示输入、元数据或运行失败；三种情况均尝试保存 JSON。
 
 修复前的 Qwen4 L1 hidden cache 可能来自错误的 ngram 行号，新版本对 Qwen4 缓存和

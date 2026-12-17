@@ -65,7 +65,14 @@ def test_nested_qwen4_text_config_and_ple(tmp_path):
                num_experts=10, layer_types=["linear_attention", "full_attention"],
                ple_layer_ids=[1])
     _checkpoint(tmp_path, model_type="qwen4_exp", hidden_size=512, text_config=cfg)
+    (tmp_path / "quant_model_description.json").write_text(json.dumps({
+        "model.language_model.layers.0.ple.ple_embedding.ngram_embedding.shard_1.quant_type": "INT8_SYM",
+        "model.language_model.layers.0.ple.value_proj.weight": "FLOAT",
+        "model.language_model.layers.0.self_attn.q_proj.weight": "W8A8_MXFP8",
+    }))
     c = describe_checkpoint(tmp_path, "ref")
+    assert c["ple_table_formats"] == ["INT8_SYM"]
+    assert c["ple_formats_by_layer"] == {"0": ["INT8_SYM"]}
     assert "text_config" in c["source"]
     assert c["hidden_size"] == 8 and c["ple_layers"] == [0]
     assert c["attention"] == ["linear_attention", "indexed_attention"]

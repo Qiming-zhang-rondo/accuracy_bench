@@ -16,6 +16,10 @@ from accuracy_checker.model_structure import get_layer_state_kwarg
 
 @pytest.fixture
 def checkpoint(tmp_path):
+    return make_checkpoint(tmp_path)
+
+
+def make_checkpoint(tmp_path, ple_embed_dim=16):
     torch.manual_seed(42)
     cfg = Qwen4ExpTextConfig(
         vocab_size=32, hidden_size=16, num_hidden_layers=2,
@@ -24,7 +28,7 @@ def checkpoint(tmp_path):
         linear_key_head_dim=8, linear_value_head_dim=8,
         moe_intermediate_size=8, shared_expert_intermediate_size=8,
         num_experts=4, num_experts_per_tok=2, hc_count=4, hc_lowrank=4,
-        ple_layer_ids=[1], ple_embed_dim=16, ngram_size=3,
+        ple_layer_ids=[1], ple_embed_dim=ple_embed_dim, ngram_size=3,
         heads_per_ngram=1, ngram_vocab_size_base=17,
         make_ngram_vocab_size_divisible_by=8, split_ngram_parts=2,
         layer_types=['linear_attention', 'indexed_attention'],

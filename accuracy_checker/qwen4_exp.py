@@ -6,10 +6,11 @@ PLE tables are mmap-backed, including HF's row-sharded checkpoint layout;
 they must never be materialized by ``to_empty`` or moved wholesale to an NPU.
 """
 import logging
-import re
 
 import torch
 from torch import nn
+
+from .qwen4_ple_table import MMapNGramEmbedding
 
 logger = logging.getLogger(__name__)
 
@@ -130,64 +131,22 @@ def layer_kwargs(layer, hidden, position_ids, position_embeddings, input_ids):
     if getattr(layer, "ple", None) is not None:
         if input_ids is None or tuple(input_ids.shape) != tuple(hidden.shape[:2]):
             raise ValueError("Qwen4 PLE replay requires the original input_ids; rerun L1 to refresh the cache")
+    from transformers.models.qwen4_exp import modeling_qwen4_exp as hf
+    # Recent QSA uses cumulative valid-token counts. Pass the same mask as
+    # the installed text model, without materializing a dense causal matrix.
+    if hasattr(hf, "create_compression_mask"):
+        mask = (hf.create_compression_mask(config=layer.self_attn.config, inputs_embeds=hidden,
+                                           attention_mask=None)
+                if hasattr(layer, "self_attn") else None)
+    else:
+        mask = build_replay_attention_mask(layer, hidden)
     return dict(
         position_ids=position_ids,
         position_embeddings=position_embeddings,
-        attention_mask=build_replay_attention_mask(layer, hidden),
+        attention_mask=mask,
         conv_mask=None,
         ple_input_ids=input_ids.to(hidden.device) if input_ids is not None else None,
     )
-
-
-class MMapNGramEmbedding(nn.Module):
-    """Read only requested rows, never concatenate the ~95 GiB PLE table.
-
-    The CPU weight marker is intentionally not a parameter/buffer: module
-    movement and shard unload must not relocate the backing table. The HF
-    PLE caller moves IDs to weight.device and the lookup result back itself.
-    """
-    def __init__(self, reader, name, shape, dtype):
-        super().__init__()
-        self.reader = reader
-        self.shape = tuple(shape)
-        self.weight = torch.empty(0, dtype=dtype, device="cpu")
-        key, filename = reader._resolve_key(name + ".weight")
-        if key is not None:
-            keys = [(0, key, filename)]
-        else:
-            keys = []
-            # Resolve runtime text-only prefixes against the original MM keys.
-            for candidate in reader.weight_map:
-                match = re.fullmatch(re.escape(name) + r"\.shard_(\d+)\.weight", candidate.replace("model.language_model.", "model."))
-                if match:
-                    keys.append((int(match[1]), candidate, reader.weight_map[candidate]))
-            keys.sort()
-            if [i for i, _, _ in keys] != list(range(len(keys))):
-                raise ValueError(f"Non-contiguous PLE shard IDs: {name}")
-        self.parts = []
-        offset = 0
-        for _, key, filename in keys:
-            tensor = reader._get_sf(filename).get_slice(key)
-            rows, width = tensor.get_shape()
-            if width != self.shape[1] or tensor.get_dtype() not in {"BF16", "F16", "F32"}:
-                raise ValueError(f"Unsupported PLE layout/dtype for {key}; expected floating-point embedding rows")
-            self.parts.append((offset, offset + rows, filename, key))
-            offset += rows
-        if offset != self.shape[0]:
-            raise ValueError(f"Missing/incomplete PLE table {name}: {offset} rows, expected {self.shape[0]}")
-
-    def forward(self, ids):
-        flat = ids.detach().to(device="cpu", dtype=torch.long).reshape(-1)
-        if flat.numel() and (flat.min() < 0 or flat.max() >= self.shape[0]):
-            raise IndexError("PLE row ID outside checkpoint table")
-        unique, inverse = flat.unique(sorted=True, return_inverse=True)
-        values = torch.empty((unique.numel(), self.shape[1]), dtype=self.weight.dtype)
-        for start, end, filename, key in self.parts:
-            selected = (unique >= start) & (unique < end)
-            if selected.any():
-                rows = (unique[selected] - start).tolist()
-                values[selected] = self.reader._get_sf(filename).get_slice(key)[rows].to(self.weight.dtype)
-        return values[inverse].reshape(*ids.shape, self.shape[1])
 
 
 def install_lazy_ple(model, model_path):

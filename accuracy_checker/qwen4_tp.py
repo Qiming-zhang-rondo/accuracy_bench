@@ -9,6 +9,7 @@ different blockwise candidate merge. Main attention, GDN and decode are intact.
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from functools import wraps
 import logging
 import math
 import time
@@ -81,6 +82,27 @@ def _compressed_keys(indexer, raw_keys, positions, key_lists, apply_rope):
     return keys_by_batch
 
 
+def _compression_keys(indexer, raw_keys, positions, counts, cache, hf):
+    """New HF contract: compress K with its group-start RoPE, updating the owner cache once."""
+    batch, queries = raw_keys.shape[:2]
+    cos, sin = (p.expand(batch, -1, -1) for p in positions)
+    tail = cache.get_compression_tail(indexer.layer_idx) if cache is not None else None
+    groups, tail = hf.prepare_compression_groups(
+        torch.cat((raw_keys, cos, sin), dim=-1), counts,
+        group_size=indexer.compress_ratio, tail=tail,
+    )
+    grouped, cos, sin = groups.split((indexer.index_head_dim, cos.size(-1), sin.size(-1)), dim=-1)
+    pooled = indexer.k_layernorm(grouped.float().mean(dim=2).to(raw_keys.dtype))
+    keys = hf.apply_rotary_pos_emb(pooled.unsqueeze(2), cos=cos[:, :, 0],
+                                   sin=sin[:, :, 0], unsqueeze_dim=2).squeeze(2)
+    if cache is not None:
+        keys = cache.update_compressed_states(
+            keys, indexer.layer_idx, counts, queries, group_size=indexer.compress_ratio,
+            tail=tail, groups=groups,
+        )
+    return keys
+
+
 def _copy_to(tensor, device):
     """Small seam for testing remote transport without an NPU in CI."""
     return tensor.to(device=device, non_blocking=True)
@@ -99,6 +121,24 @@ def _worker_context(device):
 def _query_worker(device, assignments, q, compressed, key_lists, key_offset, ratio, budget):
     with torch.no_grad(), _worker_context(device):
         # Transport original dtype. FP32 casting occurs on the target device.
+        if torch.is_tensor(key_lists):
+            # Modern HF returns physical token IDs, with a separate tail. Keep
+            # the full candidate width (including invalid groups) for top-k ties.
+            from transformers.models.qwen4_exp.modeling_qwen4_exp import select_compression_indices
+            keys = _copy_to(compressed, device).float().transpose(1, 2).unsqueeze(1)
+            counts = _copy_to(key_lists, device)
+            chunks = []
+            for start, end in assignments:
+                tile = _copy_to(q[:, start:end], device).float()
+                scores = (tile @ keys).relu_().sum(-2) / math.sqrt(q.shape[-1])
+                # HF selects the final Q boundaries of the supplied mask. Keep
+                # its left prefix for exact rank -> physical KV remapping.
+                indices = select_compression_indices(
+                    scores, counts[:, :key_offset + end + 1], budget, group_size=ratio,
+                )
+                chunks.append((start, end, indices))
+            _synchronise(device)
+            return chunks
         local_keys = [_copy_to(k, device).float() for k in compressed]
         local_ids = [_copy_to(torch.tensor(ids, dtype=torch.int32), device) for ids in key_lists]
         chunks = []
@@ -173,21 +213,39 @@ def install_query_parallel(mode="pp", device_groups=None, query_block=None, min_
     original = cls.forward
     cls._acc_query_parallel_original = original
 
-    def forward(self, hidden_states, position_embeddings, attention_mask, past_key_values):
+    compression_api = hasattr(hf, "prepare_compression_groups") and hasattr(hf, "select_compression_indices")
+
+    @wraps(original)
+    def forward(self, hidden_states, position_embeddings, attention_mask, *args, **kwargs):
+        def owner_forward():
+            return original(self, hidden_states, position_embeddings, attention_mask, *args, **kwargs)
+
         options = dict(_options)
-        devices = _select_tp_devices(hidden_states.device, _runtime["groups"])
         batch, queries = hidden_states.shape[:2]
         if (_runtime["mode"] != "tp" or queries <= 1 or queries < options["min_tokens"]
-                or len(devices) < 2 or self.training):
-            return original(self, hidden_states, position_embeddings, attention_mask, past_key_values)
+                or self.training or len(args) + len(kwargs) > 1 or kwargs.keys() - {"cache", "past_key_values"}):
+            return owner_forward()
+        devices = _select_tp_devices(hidden_states.device, _runtime["groups"])
+        if len(devices) < 2:
+            return owner_forward()
+        cache = args[0] if args else kwargs.get("cache", kwargs.get("past_key_values"))
         started = time.perf_counter()
-        key_lists = _causal_key_lists(attention_mask, batch, queries, options["query_block"])
-        if key_lists is None:
-            logger.warning("  [Qwen4 QSA TP] custom/non-prefix mask: using official owner path")
-            return original(self, hidden_states, position_embeddings, attention_mask, past_key_values)
-        keys = attention_mask.shape[-1]
-        if any(x.shape[0] != batch or x.shape[1] != keys for x in position_embeddings):
-            return original(self, hidden_states, position_embeddings, attention_mask, past_key_values)
+        if compression_api:
+            # New HF encodes causal + padding as cumulative valid-token counts.
+            # Packed sequences use a 1-D mask and must retain HF's full context.
+            if (attention_mask is None or attention_mask.ndim != 2 or attention_mask.size(0) != batch
+                    or attention_mask.size(1) <= queries
+                    or any(p.size(0) not in (1, batch) or p.size(1) != queries for p in position_embeddings)):
+                return owner_forward()
+            key_lists, keys = attention_mask, attention_mask.shape[-1] - 1
+        else:
+            key_lists = _causal_key_lists(attention_mask, batch, queries, options["query_block"])
+            if key_lists is None:
+                logger.warning("  [Qwen4 QSA TP] custom/non-prefix mask: using official owner path")
+                return owner_forward()
+            keys = attention_mask.shape[-1]
+            if any(x.shape[0] != batch or x.shape[1] != keys for x in position_embeddings):
+                return owner_forward()
         qk = self.index_qk_proj(hidden_states)
         q, raw_keys = torch.split(qk, [self.index_n_heads * self.index_head_dim,
                                       self.index_kv_heads * self.index_head_dim], dim=-1)
@@ -195,14 +253,17 @@ def install_query_parallel(mode="pp", device_groups=None, query_block=None, min_
         raw_keys = raw_keys.reshape(batch, queries, self.index_head_dim)
         q = hf.apply_rotary_pos_emb(q, cos=position_embeddings[0][:, -queries:],
                                    sin=position_embeddings[1][:, -queries:], unsqueeze_dim=2)
-        if past_key_values is not None:
-            raw_keys = past_key_values.update_indexer(raw_keys, self.layer_idx)
-        if raw_keys.shape[1] != keys:
-            raise ValueError("Qwen4 QSA cached keys and attention mask disagree")
-        compressed = _compressed_keys(self, raw_keys, position_embeddings, key_lists, hf.apply_rotary_pos_emb)
+        if compression_api:
+            compressed = _compression_keys(self, raw_keys, position_embeddings, key_lists, cache, hf)
+        else:
+            if cache is not None:
+                raw_keys = cache.update_indexer(raw_keys, self.layer_idx)
+            if raw_keys.shape[1] != keys:
+                raise ValueError("Qwen4 QSA cached keys and attention mask disagree")
+            compressed = _compressed_keys(self, raw_keys, position_embeddings, key_lists, hf.apply_rotary_pos_emb)
         indices = _query_parallel_indices(q, compressed, key_lists, keys, self.compress_ratio,
                                          self.token_budget, devices, options["query_block"])
-        result = _indices_to_mask(indices, attention_mask)
+        result = indices if compression_api else _indices_to_mask(indices, attention_mask)
         _synchronise(hidden_states.device)
         logger.info("  [Qwen4 QSA TP] indexer total=%.3fs; pooled K reused once/helper; "
                     "main attention/GDN/decode unchanged", time.perf_counter() - started)

@@ -77,7 +77,9 @@ function drawGraph(g,idx,selected){
       <text y="7" font-size="${n.label.length>12?11:13}" font-weight="650">${esc(n.label.slice(0,16))}</text><text y="26" font-size="11" class="subtext">${esc(n.desc)}</text></g>`;
   }).join('');
   const paths=xs.slice(1).map((x,i)=>`<path d="M${xs[i]+56} 92H${x-59}" marker-end="url(#arrow)"/>`).join('');
-  const label='Decoder  /  L'+idx+(a.ple_layers?.includes(idx)?'   + PLE':'')
+  const pleFormats=a.ple_formats_by_layer?.[idx]||[];
+  const pleLabel=pleFormats.length===1?'PLE · '+pleFormats[0]:'PLE';
+  const label='Decoder  /  L'+idx+(a.ple_layers?.includes(idx)?'   + '+pleLabel:'')
     +(a.engram_layer_ids?.includes(idx)?'   + Engram':'')+(a.attn_res_block_size?'   · AttnRes':'');
   const svg=`<svg id="network" xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 1010 166" role="group" aria-label="模型逻辑结构">
     <defs><marker id="arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0 0 6 3 0 6Z" fill="#8499b0"/></marker></defs>

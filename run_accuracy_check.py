@@ -170,9 +170,9 @@ def parse_args():
     parser.add_argument("--rotation_matrix", type=str, default=None,
                         help="旋转矩阵文件路径 (QuaRot global_rotation, 用于unrotate quant侧hidden states)")
     parser.add_argument("--mla_fine", action="store_true", default=True,
-                        help="L2: 对 MLA attention 做细粒度拆分 (默认开启, 同时输出大子图+小子图)")
+                        help="L2: 细粒度拆分子图，包含 MLA attention 与 Qwen PLE 查表输出 (默认开启)")
     parser.add_argument("--no_mla_fine", action="store_true",
-                        help="L2: 关闭 MLA 细粒度拆分 (只输出粗粒度 self_attn)")
+                        help="L2: 关闭细粒度拆分，仅保留主要子图")
     parser.add_argument("--activation_profile", action="store_true",
                         help="[L1/full] 统计逐层原生激活与离群通道，独立于激活伪量化")
     parser.add_argument("--activation_quant", action="store_true",

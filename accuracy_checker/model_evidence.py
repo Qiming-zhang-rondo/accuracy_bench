@@ -188,7 +188,21 @@ def descriptor_formats(desc):
         return {}
     source = ("native_loader" if any(k.startswith("__acc_native_") or k.startswith("__acc_deepseek")
                                       for k in desc) else "quant_model_description.json")
-    return {"quant_formats": formats[:32], "quant_formats_source": source}
+    result = {"quant_formats": formats[:32], "quant_formats_source": source}
+    # PLE exports may declare only a shard's .quant_type. Never infer the
+    # table type from the model-wide W/A format or a neighboring projection.
+    ple = {}
+    for key, value in desc.items():
+        if ".ple.ple_embedding.ngram_embedding." not in key or value not in formats:
+            continue
+        match = re.search(r"(?:^|\.)layers\.(\d{1,4})\.ple\.ple_embedding\.ngram_embedding\."
+                          r"(?:shard_\d+\.)?(?:weight|quant_type)$", key)
+        if match:
+            ple.setdefault(match[1], set()).add(value)
+    if ple:
+        result["ple_table_formats"] = sorted(set().union(*ple.values()))[:8]
+        result["ple_formats_by_layer"] = {idx: sorted(types)[:8] for idx, types in ple.items()}
+    return result
 
 
 def describe_checkpoint(path, side, formats=None):

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Read-only PLE/hash/lookup diagnostics; does not run a complete L1 model.
+"""Read-only Qwen PLE hash and lookup checks without loading the decoder.
 
-Exit 0: sampled lookup checks aligned (including validated metadata recovery);
-1: differences/incomplete checks;
-2: invalid metadata, invalid input, or execution failure. See JSON for scope.
+Exit 0 means sampled rows match directly or reproduce ModelSlim INT8_SYM
+or MXFP8 rounding. Exit 1 means unresolved differences or incomplete checks.
+Exit 2 means invalid input, invalid metadata or an execution failure.
 """
 import argparse
 from datetime import datetime
@@ -87,6 +87,10 @@ def main(argv=None):
         for name, path in (("ref", args.ref_model), ("quant", args.quant_model)):
             print(f"[PLE] Inspect {name}: {path}", flush=True)
             checkpoints.append(inspect_checkpoint(path, args.layer, dtype=getattr(torch, args.dtype)))
+            table = checkpoints[-1].table
+            if table is not None:
+                print(f"[PLE] {name} table={table.quant_type} group_size={table.group_size} "
+                      f"shards={len(table.parts)} lookup_dtype={args.dtype}", flush=True)
         print("[PLE] Compare full-prefix hashes / installed HF CPU+device hash / sampled lookup and shard boundaries...", flush=True)
         report = diagnose_pair(*checkpoints, ids, max_positions=args.max_positions, device=args.device)
         report["input_source"] = source
@@ -117,7 +121,7 @@ def main(argv=None):
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(_json_safe(report), ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         print(f"[PLE] JSON: {output.resolve()}")
-    return 0 if report["status"] in {"SAMPLED_LOOKUP_ALIGNED", "RECOVERED_LOOKUP_ALIGNED"} else (2 if report["status"] in {"ERROR", "INVALID_METADATA"} else 1)
+    return 0 if report["status"] in {"SAMPLED_LOOKUP_ALIGNED", "RECOVERED_LOOKUP_ALIGNED", "SAMPLED_QUANTIZATION_MATCH"} else (2 if report["status"] in {"ERROR", "INVALID_METADATA"} else 1)
 
 
 if __name__ == "__main__":

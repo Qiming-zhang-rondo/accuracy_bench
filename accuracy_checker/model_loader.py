@@ -2446,6 +2446,18 @@ def load_layer_weights_indexed(
                 _load_iquest_experts(model, layer_idx, sf_reader, quant_desc_str, dtype)
             loaded_count += 1
             continue
+        # A Qwen4 checkpoint may quantize only PLE. Its original HF MoE
+        # parameters remain 3D floats, with no per-expert projection keys.
+        # The streaming path above already skips these resident loads.
+        if qwen4 and _is_3d_quant_expert(name, param, is_quant, quant_desc_str):
+            raw_key = next((k for k in (name, name + ".weight") if sf_reader._resolve_key(k)[0]), None)
+            if raw_key and _quant_desc_type_for_reader(quant_desc_str, name + ".weight", sf_reader) == "FLOAT":
+                raw = sf_reader.get_tensor(raw_key)
+                if raw.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+                    raise ValueError(f"Expected floating packed Qwen4 experts for {raw_key}, got {raw.dtype}")
+                _assign_param_checked(name, param, raw.to(dtype), raw_key)
+                loaded_count += 1
+                continue
         expected_shape = param.shape
         param_dtype = torch.float32 if iquest and name.endswith(".mlp.router.weight") else dtype
         if adapter:
