@@ -469,6 +469,10 @@ def assemble_report(
             resolved_aq_enabled = True
         elif resolved_scope == "weight_only":
             resolved_aq_enabled = False
+    # Python callers may supply just the L1 report, without CLI evidence.
+    if getattr(l1_report, "lm_head", None):
+        model_evidence = dict(model_evidence or {})
+        model_evidence["execution"] = dict(model_evidence.get("execution") or {}, lm_head=l1_report.lm_head)
     execution = (model_evidence or {}).get("execution") or {}
     if run_mode == "l2" and execution.get("l2_activation_replay") == "mixed":
         # Do not advertise the first layer's QDQ settings as the entire replay.

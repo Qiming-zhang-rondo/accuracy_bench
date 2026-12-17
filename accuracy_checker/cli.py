@@ -56,6 +56,8 @@ def main():
     parser.add_argument("--framework_bad_reproduced", default=None,
                         choices=["true", "false"],
                         help="[boundary] 调用方直接断言框架是否复现 (true/false)")
+    parser.add_argument("--lm_head_activation_quant", choices=["auto", "on", "off"], default="auto",
+                        help="[boundary] on 仅在 Quant 输出头输入使用描述符指定的激活伪量化")
     parser.add_argument("--boundary_issue_mode", default="reproducible",
                         choices=["reproducible", "intermittent"],
                         help="[boundary] reproducible（默认）或 intermittent captured logits replay")
@@ -112,6 +114,8 @@ def main():
 
     if args.boundary and args.mode == "inference":
         args.mode = "boundary"
+    if args.lm_head_activation_quant != "auto" and args.mode != "boundary":
+        parser.error("--lm_head_activation_quant 在此入口仅适用于 Boundary")
     if not 0 <= args.sampling_trace_steps <= 256:
         parser.error("--sampling_trace_steps 应在 0 到 256 之间")
     if args.sampling_trace_steps and (

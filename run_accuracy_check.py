@@ -177,6 +177,9 @@ def parse_args():
                         help="[L1/full] 统计逐层原生激活与离群通道，独立于激活伪量化")
     parser.add_argument("--activation_quant", action="store_true",
                         help="L1: 启用激活伪量化 (类型由 --activation_quant_type 指定)")
+    parser.add_argument("--lm_head_activation_quant", choices=["auto", "on", "off"], default="auto",
+                        help="[L1/full/Boundary] Quant 输出头输入伪量化。auto 跟随 L1 激活开关，Boundary 默认关闭。"
+                             "on 单独按输出头描述符启用，off 仅关闭输出头 QDQ。")
     parser.add_argument("--l2_activation_quant", choices=["auto", "on", "off"], default="auto",
                         help="L2: 从 L1 缓存继承激活伪量化，或显式指定 on/off（旧缓存需显式指定）")
     parser.add_argument("--activation_quant_type", type=parse_activation_quant_type,
@@ -714,6 +717,7 @@ def run_hf_l1(args, ref_device, target_device, dtype):
         quant_method=args.quant_method,
         rotation_matrix=args.rotation_matrix,
         l1_target_layers=args.l1_target_layers,
+        lm_head_activation_quant=getattr(args, "lm_head_activation_quant", "auto"),
         activation_quant=args.activation_quant,
         activation_quant_type=args.activation_quant_type,
         activation_quant_backend=args.activation_quant_backend,
@@ -748,6 +752,7 @@ def run_hf_l1(args, ref_device, target_device, dtype):
         for side in ("ref", "quant")
     }
     args._report_cache_run = getattr(comparator, "_cache_run_id", None)
+    args._report_lm_head = getattr(l1_report, "lm_head", None)
     return l1_report
 
 
@@ -800,6 +805,13 @@ def run_hf_l2(args, ref_device, target_device, dtype, bad_layers):
         args.activation_quant_backend = replay['backend']
         args.activation_quant_group_size = replay['group_size']
     print_report(results)
+    if getattr(args, "mode", "") == "l2" or getattr(args, "l2", False):
+        from accuracy_checker.cache import cached_lm_head
+        from accuracy_checker.block_compare_types import lm_head_summary
+        args._report_lm_head = cached_lm_head(
+            args.ref_model, args.quant_model, prompt_text, args.quant_method, results)
+        if args._report_lm_head:
+            logger.info("\n".join(lm_head_summary(args._report_lm_head)))
     return results
 
 
@@ -959,6 +971,10 @@ def _mode_boundary(args):
         chat_template_mode=getattr(args, "chat_template_mode", "auto"),
         print_full_output=getattr(args, "print_full_output", False),
         sampling_trace_steps=getattr(args, "sampling_trace_steps", 0),
+        lm_head_activation_quant=getattr(args, "lm_head_activation_quant", "auto"),
+        activation_quant_type=getattr(args, "activation_quant_type", "AUTO"),
+        activation_quant_backend=getattr(args, "activation_quant_backend", "auto"),
+        activation_quant_group_size=getattr(args, "activation_quant_group_size", 128),
         boundary_issue_mode=getattr(args, "boundary_issue_mode", "reproducible"),
         captured_logits_json=getattr(args, "captured_logits_json", None),
         captured_request_json=getattr(args, "captured_request_json", None),
@@ -1158,6 +1174,9 @@ def _write_stage_report_artifacts(args, report, mode):
     os.makedirs(out_dir, exist_ok=True)
 
     summary_text = report.summary()
+    if mode == "l2" and getattr(args, "_report_lm_head", None):
+        from accuracy_checker.block_compare_types import lm_head_summary
+        summary_text += "\n" + "\n".join(lm_head_summary(args._report_lm_head))
     text_path = os.path.join(out_dir, "alignment_report.txt")
     with open(text_path, "w", encoding="utf-8") as f:
         f.write(summary_text)
@@ -1384,6 +1403,8 @@ def _full_run_l1(args, ref_device, target_device, dtype):
             return l1_report
         logger.info("  [full] 跳过 L1 (无 --ref_model)")
     except Exception as e:  # noqa: BLE001
+        if getattr(args, "lm_head_activation_quant", "auto") == "on":
+            raise
         logger.info(f"  [full] L1 失败: {e}")
     return None
 
@@ -1702,6 +1723,8 @@ def main():
         return
 
     mode = _resolve_mode(args)
+    if args.lm_head_activation_quant != "auto" and mode not in ("l1", "full", "boundary"):
+        raise ValueError("--lm_head_activation_quant 用于 L1/full/Boundary。L2 复用同次 L1 的输出头实验。")
     if mode in ("l1", "l2", "full", "boundary"):
         from accuracy_checker.text_adapters import validate_request
         validate_request(args, mode)

@@ -55,6 +55,7 @@ class TestCliGuide(unittest.TestCase):
             "modelSizeB", "perDeviceMemory", "rotationMatrix",
             "preflightSummary", "applyRecommendation",
             "dsparkSample", "kimiKdaField", "activationQuantType",
+            "lmHeadActivationQuant", "lmHeadActivationQuantField",
             "targetLayersField", "cacheDir", "mlaFine", "l2WorkflowNote",
             "paramSearch", "paramRows",
             "boundaryFields", "promptFile", "requestJson", "numRuns", "concurrency",
@@ -153,6 +154,90 @@ class TestCliGuide(unittest.TestCase):
         )
         self.assertIn("按 checkpoint descriptor 逐算子选择", self.html)
         self.assertIn("ref 始终保持原始精度", self.html)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js not installed")
+    def test_lm_head_switch_and_generated_commands(self):
+        # Exercise the real builder, including switching modes in the same form.
+        script = self.html.split("<script>")[-1].split("</script>")[0]
+        def section(start, end):
+            return script[script.index(start):script.index(end, script.index(start))]
+        setup = """
+            const assert=require('assert').strict, fields={};
+            const node=()=>({value:'',options:[{}],dataset:{},classList:{toggle(){}},
+                setAttribute(){},parentElement:{classList:{toggle(){}}}});
+            const document={getElementById:id=>fields[id]??=node()};
+            let result='';
+            const renderContext=()=>{}, renderStatus=()=>{},validateParameters=()=>({errors:[]});
+            const renderCommand=lines=>{result=lines.join(' ')};
+        """
+        sources = (section("var ids = [", "var dialog =") +
+                   section("function usingRef(", "function renderDevices(") +
+                   section("function pathText(", "function addStatus(") +
+                   section("function line(", "function applyPreset("))
+        check = r"""
+            el.modelType.value='qwen4_exp';
+            el.visibleDevices.value='0,1';
+            el.l2ActivationQuant.value='auto';
+            const run=(mode,v)=>{
+                el.mode.value=mode;
+                el.lmHeadActivationQuant.value=v;
+                buildCommand();
+                return result;
+            };
+            for(const mode of ['l1','full','boundary']){
+                assert(!run(mode,'auto').includes('--lm_head_activation_quant'));
+                assert(run(mode,'on').includes('--lm_head_activation_quant on'));
+                assert(!result.includes('--activation_quant'));
+                assert(run(mode,'off').includes('--lm_head_activation_quant off'));
+            }
+            el.activationQuantType.value='AUTO';
+            assert(run('l1','off').includes('--activation_quant '));
+            assert(result.includes('--lm_head_activation_quant off'));
+            el.boundaryIssueMode.value='intermittent';
+            assert(run('boundary','on').includes('--lm_head_activation_quant on'));
+            assert(!result.includes('--activation_quant'));
+            for(const mode of ['screening','l2']){
+                assert(!run(mode,'on').includes('--lm_head_activation_quant'));
+                assert(el.lmHeadActivationQuant.disabled);
+            }
+            el.modelType.value='dspark';
+            assert(!run('l1','on').includes('--lm_head_activation_quant'));
+        """
+        subprocess.run(["node"], input=setup + sources + check, text=True, check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js not installed")
+    def test_lm_head_diagnostics_rendering(self):
+        assets = HTML_REPORT.parent / "web"
+        functions = HTML_REPORT.read_text(encoding="utf-8")
+        utility = functions[functions.index("function num(v)"):functions.index("async function copyReportText")]
+        source = "\n".join((assets / filename).read_text(encoding="utf-8")
+                           for filename in ("workspace.js", "architecture.js", "compare.js"))
+        check = """
+            const assert=require('assert').strict;
+            assert.equal(lmHeadProbeCard(undefined,false),'');
+            const scores={rel_l2:0.002, cosine:0.999, top1_flips:1, first_flip_position:0};
+            const head={weight_type:'W8A8_DYNAMIC',activation_applied:true,
+                probe:{weights:scores,activation:scores,combined:scores,first_position:0,
+                       last_position:6,positions:7,baseline_rel_l2:0.04,patch_rel_l2:0.05,patch_recovery:-0.25}};
+            const card=lmHeadProbeCard(head,true);
+            for(const token of ['权重误差','激活增量','输出头合计','-25.0%','来自 L1 缓存','<td>P0</td>'])
+                assert(card.includes(token),token);
+            const partial=lmHeadProbeCard({probe:{activation:scores,skipped_reason:'<rotation>'}},false);
+            assert(partial.includes('激活增量')&&partial.includes('&lt;rotation&gt;'));
+            assert(!partial.includes('权重误差')&&!partial.includes('输出头合计'));
+            assert(!lmHeadProbeCard({probe:{weights:scores}},false).includes('激活增量'));
+            assert.equal(lmHeadProbeCard({mode:'off'},false),'');
+            const run=h=>({model_evidence:{execution:{lm_head:h}},
+                overview:{quant_model_path:'test',comparison_scope:'weight_only'}});
+            R=run(head);
+            assert(!sameRecipe(R,run({...head,activation_applied:false})));
+            assert(sameRecipe(R,run({...head,calls:7})));
+            assert.equal(diagnosticMetrics()[0].value,'-25.0%');
+            assert.equal(drawGraph(graphData(),0,5).nodes[5].target,'logits');
+            assert.equal(scopeLabel(run().overview),'仅权重');
+        """
+        subprocess.run(["node"], input="const window={};let R={};" + utility + source + check,
+                       text=True, check=True)
 
     def test_l2_form_uses_cache_and_single_device_contract(self):
         l2_block = self.html.split('} else if (mode === "l2") {', 1)[1]

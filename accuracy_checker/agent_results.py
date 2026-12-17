@@ -128,6 +128,26 @@ def _l2(rows, focus):
                 experiments=experiments[:5])
 
 
+def _lm_head(head):
+    """Only measured scalars. Never forward checkpoint keys, skip reasons or logits."""
+    if not isinstance(head, dict):
+        return {}
+    result = _numbers(head, "activation_applied calls")
+    probe = head.get("probe")
+    if isinstance(probe, dict):
+        summary = _numbers(probe, "positions first_position last_position first_flip_position "
+                                  "baseline_rel_l2 patch_rel_l2 patch_recovery")
+        for name in ("weights", "activation", "combined"):
+            block = probe.get(name)
+            if isinstance(block, dict):
+                stats = _numbers(block, "rel_l2 cosine top1_flips first_flip_position")
+                if stats:
+                    summary[name] = stats
+        if summary:
+            result["probe"] = summary
+    return result
+
+
 def _boundary(overview, execution, archive):
     evidence = archive.get("evidence") or {}
     cap = overview.get("captured_replay") or evidence.get("captured_logits_replay") or {}
@@ -208,6 +228,9 @@ def _summarize(raw, archive, limits):
         result["valid"] = True
     result.update(_numbers(ev.get("input") or {}, "token_count"))
     result.update(_numbers(ex, "kv_cache_quant_verified l2_tokens_verified"))
+    head = _lm_head(ex.get("lm_head")) or _lm_head((archive.get("evidence") or {}).get("lm_head"))
+    if head:
+        result["lm_head"] = head
     if ov.get("comparison_scope") in ("weight_only", "weight_plus_activation_qdq"):
         result["comparison_scope"] = ov["comparison_scope"]
     if l1:

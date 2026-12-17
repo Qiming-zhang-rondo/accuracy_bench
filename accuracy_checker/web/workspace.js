@@ -19,7 +19,15 @@ function modeOf(r){
   return (r.run_mode||((r.l1_layers||[]).length?((r.l2_results||[]).length?'full':'l1'):
     r.l2_results?.length?'l2':r.overview?.boundary_result||r.sampling_traces?.length?'boundary':'report')).toUpperCase();
 }
-const scopeLabel=o=>({weight_plus_activation_qdq:'权重 + 激活 QDQ',weight_only:'仅权重'})[o.comparison_scope]||'口径未记录';
+function lmHeadStatus(head){
+  if(typeof head?.activation_applied!=='boolean')return '';
+  return head.activation_applied?'LM Head 输入量化已执行':'LM Head 输入量化未执行';
+}
+function scopeLabel(o,head){
+  const scope=({weight_plus_activation_qdq:'权重 + 激活 QDQ',weight_only:'仅权重'})[o.comparison_scope]||'口径未记录';
+  const status=lmHeadStatus(head);
+  return status?'Decoder '+scope+' · '+status:scope;
+}
 const layerName=id=>id==null?'—':'L'+id;
 const fmtCount=n=>n==null?'—':Number(n).toLocaleString('en-US');
 function renderSidebar(){
@@ -88,18 +96,21 @@ function prepareWorkspace(){
   el('mode-badge').textContent=mode;
   const ts=archive[activeRun]?.ts||window.__REPORT_TS__||'';
   el('run-ts').textContent=ts.replace(/^(\d{4})(\d\d)(\d\d)_(\d\d)(\d\d)\d\d$/,'$1-$2-$3 $4:$5');
-  const facts=[arch.model_type||ev.ref?.model_type,mode==='BOUNDARY'?(o.boundary_issue_mode==='intermittent'?'现场回放':'生成定界'):scopeLabel(o),
+  const head=ev.execution?.lm_head;
+  const facts=[arch.model_type||ev.ref?.model_type,mode==='BOUNDARY'?(o.boundary_issue_mode==='intermittent'?'现场回放':'生成定界'):scopeLabel(o,head),
+    mode==='BOUNDARY'?lmHeadStatus(head):null,
     input.token_count?fmtCount(input.token_count)+' tokens':null,ev.execution?.dtype,o.device_mode,
     ev.execution?.prefill_parallel?'Prefill '+ev.execution.prefill_parallel.toUpperCase():null];
   el('run-context').innerHTML=facts.filter(Boolean).map(v=>'<span>'+esc(v)+'</span>').join('');
-  const names={overview:'诊断概览',architecture:'模型架构',compare:'跨运行对照',l1:'L1 逐层',l2:'L2 子图',logits:sampling?'采样链路':'Logits',badcase:'生成对比',evidence:'运行证据'};
+  const headOnly=head?.probe&&!sampling&&!R.logits?.token_positions?.length;
+  const names={overview:'诊断概览',architecture:'模型架构',compare:'跨运行对照',l1:'L1 逐层',l2:'L2 子图',logits:sampling?'采样链路':headOnly?'LM Head':'Logits',badcase:'生成对比',evidence:'运行证据'};
   const navicons=['target','graph','split','layers','bars','chart','run','file'];
   Object.keys(names).forEach((k,i)=>document.querySelector('[data-target="'+k+'-section"]').innerHTML=icon(navicons[i],15)+names[k]);
   const log=el('logits-section');
-  log.querySelector('h2').textContent=sampling?'生成分数与采样链路':'Logits 分布与候选词';
-  log.querySelector('.sec-desc').textContent=sampling?'按真实生成步骤核对 LM Head、模型返回、温度与采样过滤。':'比较同一位置的预测分布。高余弦仍可能伴随排名变化。';
+  log.querySelector('h2').textContent=sampling?'生成分数与采样链路':headOnly?'LM Head 输出层诊断':'Logits 分布与候选词';
+  log.querySelector('.sec-desc').textContent=sampling?'按真实生成步骤核对 LM Head、模型返回、温度与采样过滤。':headOnly?'':'比较同一位置的预测分布。高余弦仍可能伴随排名变化。';
   showModule('l1',R.l1_layers?.length);showModule('l2',R.l2_results?.length);
-  showModule('logits',sampling||R.logits?.token_positions?.length||o.logits_error);
+  showModule('logits',sampling||R.logits?.token_positions?.length||o.logits_error||headOnly);
   showModule('badcase',R.inference_compare);
   showModule('compare',false);
 }
@@ -145,6 +156,12 @@ function diagnosticMetrics(){
     if(g.max_kl!=null)add('最大 KL',fix(g.max_kl,4),'P'+g.max_kl_position+'  ·  '+g.kl_direction,{target:'logits',position:g.max_kl_position},'indigo');
     if(!l.count&&g.focus_position!=null)add('优先复核','P'+g.focus_position,'Top-K 重合 '+pct(g.focus_overlap),{target:'logits',position:g.focus_position},'amber');
   }
+  const probe=R.model_evidence?.execution?.lm_head?.probe;
+  if(Number.isFinite(probe?.patch_recovery)){
+    add('LM Head 替换恢复率',pct(probe.patch_recovery),
+        'Logits 相对 L2 '+pct(probe.baseline_rel_l2,2)+' → '+pct(probe.patch_rel_l2,2),
+        {target:'logits'},probe.patch_recovery<0?'amber':'teal');
+  }
   if(t.runs){
     add('内嵌运行',String(t.runs),'已记录 '+(R.sampling_trace_count||t.runs)+' 次',{target:'logits'});
     add('可比步骤',String(t.compared),'LM Head → 采样处理',{target:'logits'});
@@ -189,6 +206,34 @@ function prepareActions(){
 }
 
 
+function lmHeadProbeCard(head,cached){
+  const p=head?.probe;
+  if(!p)return '';
+  const rows=[
+    ['权重误差','Ref 头 → 反量化 Quant 头',p.weights],
+    ['激活增量','Quant 头输入量化前 → 量化后',p.activation],
+    ['输出头合计','Ref 头 → 实际 Quant 头',p.combined]
+  ].filter(([, ,v])=>v&&[v.rel_l2,v.cosine,v.top1_flips].some(Number.isFinite));
+  if(!rows.length&&!p.skipped_reason)return '';
+  const pos=i=>Number.isInteger(i)?'P'+i:'—';
+  const info=[cached?'来自 L1 缓存':null,head.weight_type,lmHeadStatus(head),
+    p.positions?fmtCount(p.positions)+' 个位置':null,
+    Number.isInteger(p.first_position)&&Number.isInteger(p.last_position)
+      ?pos(p.first_position)+' – '+pos(p.last_position):null].filter(Boolean);
+  const table=rows.length?`<div class="table-scroll"><table class="grid-tbl">
+      <thead><tr><th>固定 Quant 末端输入</th><th>对照 → 测试</th><th>相对 L2</th><th>余弦相似度</th><th>Top-1 翻转数</th><th>首次翻转</th></tr></thead>
+      <tbody>${rows.map(([label,pair,v])=>`<tr><td>${label}</td><td>${pair}</td><td>${pct(v.rel_l2,3)}</td>
+      <td>${fix(v.cosine,7)}</td><td>${fmtCount(v.top1_flips)}</td>
+      <td>${pos(v.first_flip_position??(v===p.combined?p.first_flip_position:null))}</td></tr>`).join('')}</tbody>
+    </table></div>`:'';
+  const recovery=Number.isFinite(p.patch_recovery)?`<div class="limit">${icon('split')}<div>
+    <b>换回 Ref 输出头 · 恢复 ${pct(p.patch_recovery)}</b>　保留 Quant 上游计算，移除输出头输入量化并换用 Ref 权重。
+    与完整 Ref logits 的相对 L2 从 ${pct(p.baseline_rel_l2,3)} 变为 ${pct(p.patch_rel_l2,3)}。${p.patch_recovery<0?'负值表示替换后总误差反而增大。':''}</div></div>`:'';
+  return `<div class="scope-banner" id="lm-head-probe">
+    <h3>LM Head · 同输入对照</h3><small>${esc(info.join(' · '))}</small>
+    ${table?'<p class="sec-desc">固定 Quant 侧送入输出头的 hidden state，逐项比较词表 logits。各行的相对 L2 以左侧为基准，不能相加。</p>'+table:''}
+    ${recovery}${p.skipped_reason?'<div class="scope-note">'+esc(p.skipped_reason)+'</div>':''}</div>`;
+}
 function fieldList(rows){
   return '<dl class="facts">'+rows.filter(([k,v])=>v!==undefined&&v!==null&&v!=='').map(([k,v])=>
     '<dt>'+esc(k)+'</dt><dd>'+esc(typeof v==='boolean'?(v?'是':'否'):typeof v==='object'?JSON.stringify(v):v)+'</dd>').join('')+'</dl>';
@@ -223,6 +268,12 @@ function renderEvidence(){
     ['Ref',o.ref_model_path],['Quant',o.quant_model_path],['设备',o.device_mode],['计算类型',x.dtype],
     ['对比模式',x.compare_mode],['Prefill',x.prefill_parallel],['框架',x.framework_name],
     ['权重执行',o.quant_method||x.quant_method],['量化标记',o.quant_format],['旋转参数',x.rotation_requested],
+    ['LM Head 权重',x.lm_head?.weight_type],['LM Head 激活请求',x.lm_head?.mode],
+    ['LM Head 实测 QDQ',x.lm_head?.activation_applied],['LM Head 激活类型',x.lm_head?.activation_type],
+    ['LM Head 权重键',x.lm_head?.weight_key],['头输入 QDQ 调用次数',x.lm_head?.calls],
+    ['头输入 QDQ 设备',x.lm_head?.qdq_device],['头输入 QDQ 精度',x.lm_head?.qdq_dtype],
+    ['头输入 scale',x.lm_head?.input_scale],['头输入 offset',x.lm_head?.input_offset],
+    ['LM Head 说明',x.lm_head?.reason],
     ['激活 QDQ 请求',x.activation_quant_requested],['激活类型',o.activation_quant_type],['后端请求',o.activation_quant_backend],
     ['分组大小',o.activation_quant_group_size],['L2 缓存有 ID',x.l2_tokens_verified],['L2 激活回放',x.l2_activation_replay],
     ['模型结构差异',ev.disagreements?.join(' / ')],['框架对比',cap.verdict],
@@ -254,5 +305,11 @@ function renderEvidence(){
   prepareActions();
 }
 function renderWorkspace(){
+  const probe=lmHeadProbeCard(R.model_evidence?.execution?.lm_head,modeOf(R)==='L2');
+  if(probe){
+    const root=el('logits');
+    if(!R.sampling_traces?.length&&!R.logits?.token_positions?.length&&!R.overview?.logits_error)root.replaceChildren();
+    root.insertAdjacentHTML('afterbegin',probe);
+  }
   renderOverview();renderArchitecture();renderComparisons();renderEvidence();
 }

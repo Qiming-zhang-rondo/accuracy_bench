@@ -26,6 +26,7 @@ _ID = re.compile(r"[0-9a-f]{32}")
 _METADATA = frozenset({
     "mode", "model", "issue_mode", "parent_id", "input_hash", "profile_hash",
     "activation_profile", "activation_quant", "sampling_trace_steps", "target_layers",
+    "lm_head_activation_quant",
 })
 _PENDING = {"queued", "running"}
 _TERMINAL = {"succeeded", "failed", "cancelled", "interrupted"}

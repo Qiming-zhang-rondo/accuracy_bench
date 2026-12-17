@@ -189,6 +189,20 @@ W4A4_DYNAMIC 在 NPU 上默认通过 `torch_npu.npu_dynamic_quant(..., dst_type=
 
 Chat/Instruct 模型建议使用 `--messages '[{"role":"user","content":"你好"}]'`，工具会调用 tokenizer 的 `apply_chat_template(..., add_generation_prompt=True)`；裸 `--prompt` 不会自动补 chat template。报告会记录输入方式，Prompt prefill 的最后一个 position 才是首个 Decode Token。L1 logits 对短 prompt（≤1024）默认显示全部 position；长 prompt 为避免全词表投影占满内存默认只采集最后 32 个，可用 `--logits_max_positions 0` 取消上限。
 
+## 单独诊断 LM Head 量化
+
+LM Head 把最后一层的隐藏状态投影成词表 logits。权重按检查点格式加载。参数页的 **LM Head 输入激活伪量化** 只控制 Quant 侧输出投影前的输入 QDQ，不改动 Ref、embedding 或 PLE 查表。CLI 和 Agent API 使用同名选项 `lm_head_activation_quant`。
+
+| 在现有命令中追加 | L1 / full | Boundary 必现生成、偶现回放 |
+| --- | --- | --- |
+| `--lm_head_activation_quant auto`（默认） | 跟随 `--activation_quant` 和格式筛选 | 关闭 |
+| `--lm_head_activation_quant on` | 即使 Decoder 关闭激活伪量化，也按输出头描述执行 | 只在 Quant 输出头执行 |
+| `--lm_head_activation_quant off` | 保留输出头权重量化，关闭其输入伪量化 | 关闭 |
+
+例如，先在原 L1 命令中去掉 `--activation_quant`，追加 `--lm_head_activation_quant on`，即可单独观察 LM Head 输入量化的影响。使用完整前向，去掉会提前停止的 `--l1_target_layers`。工具读取 `quant_model_description.json` 中输出头自己的格式。Qwen 缩模覆盖 `W8A8_DYNAMIC`、静态 `W8A8`（需标量 `input_scale`、`input_offset`）、`W8A8_MXFP8` 和 `W4A8_MXFP`。显式开启时，缺少描述、格式不匹配或不支持会报错。
+
+在 **Logits → LM Head 同输入对照** 中，固定 Quant 侧经过最终归一化的输入，对照参考头、仅量化权重的头、再加输入 QDQ 的头。报告显示权重误差、激活增量、合计误差及 Top-1 翻转。恢复率为 `1 − 换回参考头后的 logits 误差 / 原始 logits 误差`，两次均与真实 Ref logits 比较。恢复率较低时，上游误差仍可能占主导。基线误差为零时不计算恢复率，启用旋转且无法确认坐标一致时跳过跨权重对照。L2 仅展示与当前层缓存属于同次 L1 的摘要。Boundary 在运行证据中记录执行状态与调用次数。
+
 ## 回放层间误差和采样过程
 
 在 `cli_params_guide.html` 中选择对应开关，也可在原命令后追加参数。两项采集默认关闭，旧 L1 报告重新生成后可回放已有的逐层指标，未采集的激活与采样分数需要重新运行。

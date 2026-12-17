@@ -293,6 +293,8 @@ _ARCH_FIELDS = (
 def _boundary_evidence(boundary, execution):
     ev = boundary.get("evidence", {})
     execution["framework_name"] = boundary.get("framework_name")
+    if ev.get("lm_head"):
+        execution["lm_head"] = ev["lm_head"]
     execution["limitations"] = list(boundary.get("limitations") or [])
     if ev.get("error"):
         execution["error"] = str(ev["error"])[:1000]
@@ -339,6 +341,8 @@ def build_model_evidence(args, mode, *, l2_results=None, boundary=None, l0=None)
         identity = _boundary_evidence(boundary or {}, execution)
     else:
         limits = []
+        if getattr(args, "_report_lm_head", None):
+            execution["lm_head"] = args._report_lm_head
         execution.update(
             rotation_requested=bool(getattr(args, "rotation_matrix", None)),
             activation_quant_requested=getattr(args, "_report_activation_request",

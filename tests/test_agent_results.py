@@ -45,6 +45,27 @@ def test_full_distinguishes_candidates_and_measured_patches(tmp_path):
     assert "上游" in r["next_steps"][0]["label"]
 
 
+def test_lm_head_summary_preserves_measured_fields_only(tmp_path):
+    stats = {"rel_l2": .02, "cosine": float("inf"), "top1_flips": 1,
+             "first_flip_position": 0, "logits": ["PRIVATE"] * 1000}
+    _report(tmp_path, {"run_mode": "l1", "l1_layers": [{"layer_idx": 1, "cos_sim": .97}],
+                       "model_evidence": {"execution": {"lm_head": {
+                           "activation_applied": True, "calls": 1, "reason": "PRIVATE",
+                           "probe": {"positions": 4, "patch_recovery": -.1, "weights": stats,
+                                     "combined": stats, "activation": stats, "skipped_reason": "PRIVATE"}}}}})
+    head = _read(tmp_path)["lm_head"]
+    assert head["activation_applied"] is True and head["calls"] == 1
+    assert head["probe"]["patch_recovery"] == -.1
+    for source in ("weights", "activation", "combined"):
+        assert head["probe"][source] == {"rel_l2": .02, "top1_flips": 1, "first_flip_position": 0}
+
+
+def test_lm_head_boundary_archive_fallback(tmp_path):
+    _report(tmp_path, {"boundary_result": "INCONCLUSIVE", "evidence": {"lm_head": {
+        "activation_applied": False, "calls": 0, "weight_key": "PRIVATE"}}}, "boundary_result.json")
+    assert _read(tmp_path)["lm_head"] == {"activation_applied": False, "calls": 0}
+
+
 def test_activation_coverage_is_measured_and_bounded(tmp_path):
     def layer(i):
         return {"layer_idx": i, "cos_sim": .9, "activation_profile": {

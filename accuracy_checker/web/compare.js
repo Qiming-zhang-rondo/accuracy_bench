@@ -9,7 +9,8 @@ function sameRecipe(a,b){
   if(!x.quant_model_path||!x.comparison_scope||x.comparison_scope==='unknown')return false;
   const fields=['ref_model_path','quant_model_path','quant_method','comparison_scope','activation_quant_enabled',
     'activation_quant_type','activation_quant_backend','activation_quant_group_size'];
-  return fields.every(k=>x[k]===y[k])&&['dtype','rotation_requested'].every(k=>e.execution?.[k]===f.execution?.[k]);
+  return fields.every(k=>x[k]===y[k])&&['dtype','rotation_requested'].every(k=>e.execution?.[k]===f.execution?.[k])&&
+    ['weight_type','activation_applied','activation_type'].every(k=>e.execution?.lm_head?.[k]===f.execution?.lm_head?.[k]);
 }
 function samePrefix(a,b){
   const x=a.model_evidence?.input,y=b.model_evidence?.input;
@@ -68,7 +69,7 @@ function renderPair(root,peers){
       }
     }
     root.querySelector('.pair-detail').innerHTML=`<div class="limit">${icon('check')}<span>两份输入 ID 哈希与 Ref 路径一致。请核对权重版本、激活和旋转设置，多个变量同时变化时无法单独归因。${aligned?'':'未确认完全相同的 prefill 位置，跳过分布差值。'}</span></div>
-      <div class="table-scroll"><table class="grid-tbl"><thead><tr><th>指标</th><th>基线 · ${esc(scopeLabel(base.overview))}</th><th>当前 · ${esc(scopeLabel(R.overview))}</th><th>当前 − 基线</th></tr></thead><tbody>${rows.join('')||'<tr><td colspan="4">未找到可配对的测点</td></tr>'}</tbody></table></div>`;
+      <div class="table-scroll"><table class="grid-tbl"><thead><tr><th>指标</th><th>基线 · ${esc(scopeLabel(base.overview,base.model_evidence?.execution?.lm_head))}</th><th>当前 · ${esc(scopeLabel(R.overview,R.model_evidence?.execution?.lm_head))}</th><th>当前 − 基线</th></tr></thead><tbody>${rows.join('')||'<tr><td colspan="4">未找到可配对的测点</td></tr>'}</tbody></table></div>`;
   };
   picker.onchange=change;change();
 }

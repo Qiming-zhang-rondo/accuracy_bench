@@ -144,6 +144,28 @@ class BadLayerDetection:
     first_threshold_crossing: Optional[str] = None   # 第一个 cos_sim < 0.99 的层名
 
 
+def lm_head_summary(info):
+    """Same-input head experiment, distinct from accumulated decoder error."""
+    qdq = info.get("activation_type") if info.get("activation_applied") else "off"
+    source = " · 复用同次 L1" if info.get("source") == "l1_cache" else ""
+    lines = [f"  [LM Head{source}] 权重={info.get('weight_type')}, 输入 QDQ={qdq}"]
+    probe = info.get("probe") or {}
+    if info.get("reason"):
+        lines.append(f"    {info['reason']}")
+    if probe.get("skipped_reason"):
+        lines.append(f"    {probe['skipped_reason']}")
+    if probe.get("positions"):
+        lines.append(f"    固定 Quant 侧最终输入，位置 {probe['first_position']}–{probe['last_position']}")
+    for key, label in (("weights", "权重"), ("activation", "激活增量"), ("combined", "输出头合计")):
+        row = probe.get(key)
+        if row:
+            rel = "N/A" if row["rel_l2"] is None else f"{row['rel_l2']:.4%}"
+            lines.append(f"    {label} rel_L2={rel}, Top-1 翻转={row['top1_flips']}/{probe['positions']}")
+    if probe.get("patch_recovery") is not None:
+        lines.append(f"    替换为 Ref 头后 logits 误差恢复率={probe['patch_recovery']:.2%}")
+    return lines
+
+
 @dataclass
 class BlockCompareReport:
     """L1对比总报告"""
@@ -166,6 +188,7 @@ class BlockCompareReport:
     # Concrete reason when logits were requested but unavailable (or skipped
     # by --l1_target_layers); avoids a silent missing HTML panel.
     logits_error: Optional[str] = None
+    lm_head: Optional[dict] = None
     # 缓存的检测结果 (首次调用 _detect_bad_layers 后填充)
     _detection_cache: Optional[BadLayerDetection] = field(default=None, repr=False)
 
@@ -356,7 +379,7 @@ class BlockCompareReport:
                 "单次结果不能拆分两者贡献。"
             )
         elif self.activation_quant_enabled is False:
-            lines.append("  对比口径: 仅权重误差 (Activation QDQ 关闭)")
+            lines.append("  Decoder 对比口径: 仅权重误差 (Activation QDQ 关闭)")
         else:
             lines.append("  对比口径: 未记录 (历史/外部构造报告)")
         if self.quant_method:
@@ -365,6 +388,8 @@ class BlockCompareReport:
         for r in self.results:
             lines.append(f"  {r}")
         lines.append(f"{'='*70}")
+        if self.lm_head:
+            lines.extend(lm_head_summary(self.lm_head))
         if self.topk_result:
             lines.append(str(self.topk_result))
             lines.append(f"{'='*70}")

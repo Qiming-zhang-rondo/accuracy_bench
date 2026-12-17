@@ -15,6 +15,9 @@ from .text_adapters import generation_uses_cache, text_adapter, validate_pair
 Alias = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")]
 JobId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 Devices = Annotated[str, Field(pattern=r"^(cpu|(cuda|npu):[0-9]+(,[0-9]+)*)$")]
+LMHeadMode = Annotated[Literal["auto", "on", "off"], Field(description=(
+    "Quant LM Head input QDQ. auto follows decoder activation_quant for L1/full and "
+    "is off in Boundary. on requires a compatible output-head descriptor."))]
 
 
 class Strict(BaseModel):
@@ -28,6 +31,7 @@ class Message(Strict):
 
 class Text(Strict):
     model: Alias
+    lm_head_activation_quant: LMHeadMode = "auto"
     prompt: str | None = Field(default=None, min_length=1)
     messages: list[Message] | None = Field(default=None, min_length=1, max_length=1024)
     chat_template_mode: Literal["auto", "always", "never"] = "auto"
@@ -91,6 +95,7 @@ class Captured(Strict):
     mode: Literal["intermittent"]
     model: Alias
     capture: Alias
+    lm_head_activation_quant: LMHeadMode = "auto"
 
 
 Diagnosis = Annotated[Union[Compare, Replay, Generate, Captured], Field(discriminator="mode")]
@@ -222,6 +227,7 @@ def inspect_model(profile):
         "attention": sorted(set(filter(None, evidence.get("attention", [])))),
         "full_prefix_recompute": not generation_uses_cache(kind),
         "activation_profile_modes": [m for m in modes if m in ("l1", "full")],
+        "lm_head_activation_quant_modes": [m for m in modes if m != "l2"],
         "sampling_trace_mode": "boundary",
         "external_rotation_modes": [m for m in modes if m != "boundary" and m != "intermittent"]
         if profile.rotation_matrix else [],
@@ -288,6 +294,9 @@ def plan(task, registry, queue):
     mode = "boundary" if isinstance(task, Captured) else task.mode
     args = ["--mode", mode, "--quant_model", profile.quant_model, "--dtype", profile.dtype]
     meta = {"model": task.model, "mode": mode, "profile_hash": signature}
+    if isinstance(task, (Compare, Generate, Captured)):
+        meta["lm_head_activation_quant"] = task.lm_head_activation_quant
+        args.extend(["--lm_head_activation_quant", task.lm_head_activation_quant])
     if profile.rotation_matrix and mode != "boundary":
         args.extend(["--rotation_matrix", profile.rotation_matrix])
     if mode == "boundary":

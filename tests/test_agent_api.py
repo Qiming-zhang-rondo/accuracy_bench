@@ -25,6 +25,10 @@ def opt(key):
     return sys.argv[sys.argv.index('--'+key)+1]
 text = sys.stdin.read()
 mode = opt('mode')
+if mode == 'l2':
+    assert '--lm_head_activation_quant' not in sys.argv
+else:
+    assert opt('lm_head_activation_quant') in ('auto', 'on', 'off')
 report, cache = Path(opt('output_dir')), Path(opt('cache_dir'))
 assert not list(report.iterdir())
 if mode == 'boundary':
@@ -43,6 +47,9 @@ else:
         assert opt('target_layers') == '1' and (cache/'latest_l1_test.json').exists()
 doc = dict(overview=dict(prompt=text, input_mode='messages'), run_mode=mode,
            l1_layers=[dict(layer_idx=1,cos_sim=0.91,rel_l2=0.1)] if mode=='l1' else [])
+if mode != 'l2':
+    doc['model_evidence'] = {'execution': {'lm_head': {
+        'activation_applied': opt('lm_head_activation_quant') == 'on'}}}
 (report/'report_data.json').write_text(json.dumps(doc))
 (report/'product_report.html').write_text('<html>human review</html>')
 """
@@ -128,7 +135,23 @@ def test_agent_boundary(client):
     submit(client, mode="intermittent", capture="case")
 
 
+@pytest.mark.parametrize("mode,setting", [
+    ("l1", "on"), ("boundary", "off"), ("intermittent", "on"),
+])
+def test_head_mode_is_independent_and_persisted(client, mode, setting):
+    fields = ({"capture": "case"} if mode == "intermittent"
+              else {"messages": [dict(role="user", content="SECRET")]})
+    if mode == "boundary":
+        fields["temperature"] = .8
+    result = submit(client, mode=mode, lm_head_activation_quant=setting, **fields)
+    assert result["lm_head"]["activation_applied"] is (setting == "on")
+    meta = client.get("/v1/jobs/" + result["id"]).json()["metadata"]
+    assert meta["lm_head_activation_quant"] == setting and not meta.get("activation_quant")
+
+
 @pytest.mark.parametrize("invalid", [
+    {"mode": "l1", "prompt": "SECRET", "lm_head_activation_quant": "SECRET"},
+    {"mode": "l2", "parent_id": "a" * 32, "target_layers": [1], "lm_head_activation_quant": "on"},
     {"mode": "l1", "quant_model": "/tmp/untrusted", "prompt": "SECRET"},
     {"mode": "l1", "prompt": "SECRET", "messages": [dict(role="user", content="SECRET")]},
     {"mode": "l1", "chat_template_mode": "never", "messages": [dict(role="user", content="SECRET")]},
@@ -178,6 +201,10 @@ def test_multi_cuda_indices_and_boundary_rotation(client, tmp_path):
     assert "cuda:0,cuda:1,cuda:2,cuda:3" in cmd and "--rotation_matrix" not in cmd
     cmd, _, _ = plan(Compare(model="gpu", mode="l1", prompt="x"), table, None)
     assert "cuda:0,cuda:1" in cmd and "cuda:2,cuda:3" in cmd and "--rotation_matrix" in cmd
+    assert cmd[cmd.index("--lm_head_activation_quant") + 1] == "auto"
+    cmd, _, _ = plan(Compare(model="gpu", mode="full", prompt="x", activation_quant=True,
+                             lm_head_activation_quant="off"), table, None)
+    assert "--activation_quant" in cmd and cmd[cmd.index("--lm_head_activation_quant") + 1] == "off"
 
 def test_mcp_validation_does_not_echo_prompt():
     pytest.importorskip("mcp")

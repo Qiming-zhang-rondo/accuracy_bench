@@ -2021,6 +2021,32 @@ def _hf_log_summary(results: List[Dict[str, Any]]):
     logger.info("=" * 70)
 
 
+@contextmanager
+def _hf_lm_head_qdq(model, model_path, mode, requested_type, backend, group_size, evidence):
+    """Scope exactly one pre-hook to generation or captured-ID replay."""
+    if mode != "on":
+        yield
+        return
+    from .lm_head_quant import install_lm_head_qdq
+
+    handle, info = install_lm_head_qdq(
+        model, model_path, mode=mode, requested_type=requested_type,
+        backend=backend, group_size=group_size,
+    )
+    try:
+        yield
+        if not info.get("activation_applied"):
+            raise RuntimeError("lm_head_activation_quant=on but model forward bypassed the LM Head QDQ hook")
+        logger.info("  [LM Head] quant input QDQ=%s, device=%s, calls=%s",
+                    info.get("activation_type"), info.get("qdq_device"), info.get("calls"))
+    finally:
+        if handle is not None:
+            handle.remove()
+        if evidence is not None:
+            evidence.clear()
+            evidence.update(info)
+
+
 def hf_inference_check(
     model_path: str,
     devices: str = "npu:0",
@@ -2050,6 +2076,11 @@ def hf_inference_check(
     replay_positions=None,
     replay_attention_mask=None,
     sampling_trace_steps: int = 0,
+    lm_head_activation_quant: str = "auto",
+    activation_quant_type: str = "AUTO",
+    activation_quant_backend: str = "auto",
+    activation_quant_group_size: int = 128,
+    lm_head_evidence: Optional[Dict[str, Any]] = None,
 ) -> Any:
     """
     通用 HF 推理检查入口。
@@ -2069,12 +2100,22 @@ def hf_inference_check(
         verbose: 是否打印详细进度
         use_cpu_dequant: 回退到旧 CPU 全量反量化流程
         noquit: 推理完成后不退出，进入交互模式
+        lm_head_activation_quant: 仅 on 在生成和定点回放时启用输出头输入 QDQ
+        lm_head_evidence: 可选，记录本次实际使用的输出头激活格式和调用次数
 
     Returns:
         结果列表
     """
     from .sampling_trace import validate_trace_steps
     validate_trace_steps(sampling_trace_steps)
+    if lm_head_activation_quant not in ("auto", "on", "off"):
+        raise ValueError("lm_head_activation_quant must be auto, on or off")
+    if lm_head_evidence is not None:
+        lm_head_evidence.clear()
+        lm_head_evidence.update(
+            mode=lm_head_activation_quant, activation_type=None, activation_applied=False, calls=0,
+            reason="尚未执行输出头输入量化" if lm_head_activation_quant == "on" else "未启用输出头输入量化",
+        )
     if replay_input_ids is not None and sampling_trace_steps:
         raise ValueError("captured replay 不执行采样，无法启用 sampling_trace_steps")
     dtype_map = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
@@ -2107,25 +2148,27 @@ def hf_inference_check(
         )
     first_device = device_list[0]
 
-    if replay_input_ids is not None:
-        if replay_positions is None:
-            raise ValueError("replay_positions is required with replay_input_ids")
-        return _hf_replay_logits(
-            model, replay_input_ids, replay_positions, first_device, verbose=verbose,
-            attention_mask=replay_attention_mask,
-        )
+    with _hf_lm_head_qdq(model, model_path, lm_head_activation_quant, activation_quant_type,
+                         activation_quant_backend, activation_quant_group_size, lm_head_evidence):
+        if replay_input_ids is not None:
+            if replay_positions is None:
+                raise ValueError("replay_positions is required with replay_input_ids")
+            return _hf_replay_logits(
+                model, replay_input_ids, replay_positions, first_device, verbose=verbose,
+                attention_mask=replay_attention_mask,
+            )
 
-    # ---- Step 6: 推理 ----
-    results = _hf_run_generation(
-        model, tokenizer, prompt_file, thinking, max_new_tokens, first_device,
-        verbose, num_runs=num_runs, concurrency=concurrency,
-        stop_predicate=stop_predicate, conversations_override=conversations,
-        request_tools_override=request_tools,
-        chat_template_mode=chat_template_mode,
-        generation_config=generation_config,
-        print_full_output=print_full_output,
-        sampling_trace_steps=sampling_trace_steps,
-    )
+        # ---- Step 6: 推理 ----
+        results = _hf_run_generation(
+            model, tokenizer, prompt_file, thinking, max_new_tokens, first_device,
+            verbose, num_runs=num_runs, concurrency=concurrency,
+            stop_predicate=stop_predicate, conversations_override=conversations,
+            request_tools_override=request_tools,
+            chat_template_mode=chat_template_mode,
+            generation_config=generation_config,
+            print_full_output=print_full_output,
+            sampling_trace_steps=sampling_trace_steps,
+        )
 
     # PPL
     _hf_run_ppl(model, tokenizer, first_device, skip_ppl)

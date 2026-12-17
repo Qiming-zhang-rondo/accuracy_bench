@@ -22,6 +22,11 @@ function drawGraph(g,idx,selected){
   const attnName=attn==='indexed_attention'&&a.model_type?.startsWith('qwen4')?'QSA':attentionName[attn]||attn||'Attention';
   const ffnName=moe?(ffn==='hash_moe'?'Hash MoE':'MoE'):(ffn==='dense'?'Dense FFN':'FFN');
   const logits=R.insights?.logits||{},trace=R.insights?.trace||{},sample=R.sampling_traces?.length;
+  const head=R.model_evidence?.execution?.lm_head,probe=head?.probe;
+  const headTip=[head?.weight_type,lmHeadStatus(head),
+    probe?.combined?'同输入输出头误差 '+pct(probe.combined.rel_l2,3):null,
+    Number.isFinite(probe?.patch_recovery)?'换回 Ref 头恢复 '+pct(probe.patch_recovery):null,
+    probe?.skipped_reason].filter(Boolean).join(' · ');
   const emb=R.l1_layers?.find(r=>r.layer_idx===-1);
   const observed=s=>s?.ref?.tokens||s?.quant?.tokens;
   const patch=pattern=>p?.subgraphs?.filter(s=>pattern.test(s.name)&&s.patch_recovery!=null)||[];
@@ -55,8 +60,8 @@ function drawGraph(g,idx,selected){
       tip:sweep('ffn_input',ffnName,fp),site:'ffn_input',target:observed(probes.ffn_input)?'l1':fp.length?'l2':'evidence'},
     {label:'Block 输出',desc:l?.rel_l2!=null?'L2 '+pct(l.rel_l2,2):p?.base_l2!=null?'基线 '+pct(p.base_l2,2):'Hidden state',kind:'out',has:l?.cos_sim!=null||p?.base_l2!=null,
       tip:l?'cos '+fix(l.cos_sim,6)+'　相对 L2 '+pct(l.rel_l2,2)+'　SNR '+fix(l.snr,2)+' dB'+(observed(probes.block_output)?'　'+sweep('block_output','',[]):''):p?'输入替换恢复 '+pct(p.input_recovery)+'　子图干预边界 '+(p.impact_boundary||'未确定'):'本层没有单独记录的输出对齐数据。',site:'block_output',target:l?'l1':p?'l2':'evidence'},
-    {label:'LM Head',desc:logits.count?fmtCount(logits.count)+' 个位置':a.vocab_size?'V = '+fmtCount(a.vocab_size):'词表投影',kind:'head',has:logits.count||trace.compared,
-      tip:logits.count?'末层之后的词表结果。'+(logits.max_kl!=null?'优先复核 P'+logits.max_kl_position+'，KL '+fix(logits.max_kl,5)+'。':'仅依据已记录的候选与排名复核。'):trace.compared?'逐步对照模型输出与投影值，核查 final_logit_softcapping。':'本次没有可比的词表分数。',target:logits.count||trace.compared?'logits':'evidence'},
+    {label:'LM Head',desc:head?.activation_applied?'输入 QDQ':logits.count?fmtCount(logits.count)+' 个位置':a.vocab_size?'V = '+fmtCount(a.vocab_size):'词表投影',kind:'head',has:logits.count||trace.compared||probe||head?.activation_applied,
+      tip:headTip||(logits.count?'末层之后的词表结果。'+(logits.max_kl!=null?'优先复核 P'+logits.max_kl_position+'，KL '+fix(logits.max_kl,5)+'。':'仅依据已记录的候选与排名复核。'):trace.compared?'逐步对照模型输出与投影值，核查 final_logit_softcapping。':'本次没有可比的词表分数。'),target:logits.count||trace.compared||probe?'logits':'evidence'},
     {label:sample?'选词':'预测分布',desc:sample?'采样链路':logits.count?'Top-K':'未采集',kind:'prob',has:sample||logits.compared,
       tip:sample?'展示 Transformers 处理器执行顺序和最终所选 token。':logits.count?'固定输入下的位置预测不等同于实际逐步生成。':'未采集实际选择或分布。',target:sample||logits.count?'logits':'evidence'}
   ];

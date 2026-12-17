@@ -476,7 +476,7 @@
           <div class="grid-2">
             <div class="wide mode-note hidden" id="l2WorkflowNote" aria-hidden="true">
               <strong>L2 使用 L1 缓存做目标层反事实诊断。</strong>
-              每侧只使用一张设备卡；目标层可手动填写，也可留空后按 ref 模型、Prompt 和 cache 目录自动发现。Prompt 必须与生成缓存时完全一致。
+              每侧只使用一张设备卡，目标层可手动填写，也可留空后按 ref 模型、Prompt 和 cache 目录自动发现。Prompt 必须与生成缓存时完全一致。缓存中如有 LM Head 诊断摘要，报告会沿用该次 L1 的实验结果。
             </div>
             <div id="quantMethodField">
               <label for="quantMethod">量化加载</label>
@@ -510,9 +510,9 @@
               <span class="hint">在同一次前向中观察层输出和可捕获的注意力投影输入。仅统计，不改变激活量化设置。</span>
             </div>
             <div id="activationQuantField">
-              <label for="activationQuantType">激活伪量化类型</label>
+              <label for="activationQuantType">Decoder 激活伪量化类型</label>
               <select id="activationQuantType">
-                <option value="">关闭 · 不做激活伪量化</option>
+                <option value="">关闭 · 不量化 Decoder 激活</option>
                 <option value="AUTO">AUTO · 按 checkpoint descriptor 逐算子选择（推荐）</option>
                 <option value="W8A8_MXFP8">W8A8_MXFP8 · MXFP8 per-block</option>
                 <option value="W4A8_MXFP">W4A8_MXFP · MXFP8 per-block</option>
@@ -521,6 +521,15 @@
                 <option value="W4A4_INT4_PER_GROUP">W4A4_INT4_PER_GROUP · INT4 hidden-axis per-group</option>
               </select>
               <span class="hint">推荐 AUTO，按量化描述逐算子选择。FLOAT 和回退层保持原精度。INT4 逐组激活需显式指定。</span>
+            </div>
+            <div id="lmHeadActivationQuantField">
+              <label for="lmHeadActivationQuant">LM Head 输入激活伪量化</label>
+              <select id="lmHeadActivationQuant" aria-describedby="lmHeadHint">
+                <option value="auto">自动 · 跟随当前模式</option>
+                <option value="on">开启 · 按输出头量化描述执行</option>
+                <option value="off">关闭 · 跳过输出头输入量化</option>
+              </select>
+              <span class="hint" id="lmHeadHint">自动跟随 Decoder 激活设置。可单独开启，权重仍按原设置加载。</span>
             </div>
             <div id="activationQuantBackendField">
               <label for="activationQuantBackend">激活后端</label>
@@ -802,11 +811,12 @@
             <tr><td><code>--quant_method</code></td><td>dequantize</td><td>dequantize / fake_quant；standalone DSpark 只支持 dequantize。</td></tr>
             <tr><td><code>--layers_per_shard</code></td><td>8</td><td>L1 每批层数。4 卡大模型建议从 2 开始，显存充足再增大。</td></tr>
             <tr><td><code>--cache_top_k</code></td><td>0</td><td>保存 cos_sim 最低的 N 层输入供 L2 使用。</td></tr>
-            <tr><td><code>--l1_target_layers</code></td><td>空</td><td>L1 只报告指定层，但仍从第 0 层 forward 以保持真实上下文。</td></tr>
+            <tr><td><code>--l1_target_layers</code></td><td>空</td><td>L1 从第 0 层计算到最后一个指定层，跳过 LM Head。不能同时使用 <code>--lm_head_activation_quant on</code>。</td></tr>
             <tr><td><code>--rotation_matrix</code></td><td>空</td><td>QuaRot 等旋转量化且 R 未融合时提供；普通非旋转 W8A8 不需要。</td></tr>
             <tr><td><code>--mla_fine</code> / <code>--no_mla_fine</code></td><td>开启</td><td>控制 L2 的细粒度拆分。Qwen3.8 默认单独对比 <code>ple.ple_embedding</code> 查表输出及整个 <code>ple</code>。</td></tr>
             <tr><td><code>--activation_profile</code></td><td>false</td><td>L1 / full 按层记录原生激活的峰值、位置、离群通道命中率和分块热力图。独立于激活伪量化。</td></tr>
             <tr><td><code>--activation_quant</code></td><td>false</td><td>在 L1 quant 侧启用 descriptor 驱动的激活伪量化，L2 也可用来指定开启；ref 始终保持原始精度。</td></tr>
+            <tr><td><code>--lm_head_activation_quant</code></td><td>auto</td><td>L1 / full 的 auto 跟随激活伪量化设置并匹配 LM Head 描述，Boundary 的 auto 默认关闭。on 可单独量化 Quant 输出头的输入，off 可单独跳过。均不改变权重反量化。L2 沿用缓存中的输出头诊断摘要。</td></tr>
             <tr><td><code>--l2_activation_quant</code></td><td>auto</td><td>L2 继承新缓存设置；旧缓存需按 L1 原设置明确选择 on 或 off。</td></tr>
             <tr><td><code>--activation_quant_type</code></td><td>AUTO</td><td>AUTO 按每个权重的 descriptor 自动选择；也可显式指定 W8A8_MXFP8 / W4A8_MXFP / W4A4_MXFP4 / W4A4_DYNAMIC / W4A4_INT4_PER_GROUP。</td></tr>
             <tr><td><code>--activation_quant_backend</code></td><td>auto</td><td>W4A4_DYNAMIC 在 NPU 上默认使用原生 npu_dynamic_quant；torch 仅用于无 NPU 自检或算子差异诊断。</td></tr>
@@ -871,7 +881,7 @@
         "modelSizeB", "perDeviceMemory", "refDevices", "quantDevices",
         "compareMode", "prefillParallel", "glmAttnQueryBlock", "glmAttnSelectedBlock", "deepseekV4QueryBlock", "deepseekV4KeyBlock", "chatTemplateMode", "kimiKdaBackend", "layersPerShard",
         "qwen4QueryBlock", "qwen4TpMinTokens",
-        "quantMethod", "dtype", "l2ActivationQuant", "activationQuantType", "activationQuantBackend", "activationQuantGroupSize", "cacheTopK", "cacheDir", "mlaFine",
+        "quantMethod", "dtype", "l2ActivationQuant", "activationQuantType", "lmHeadActivationQuant", "activationQuantBackend", "activationQuantGroupSize", "cacheTopK", "cacheDir", "mlaFine",
         "outputDir", "prompt", "rawPromptFile", "promptFile", "requestJson", "boundaryIssueMode", "capturedLogitsJson", "capturedRequestJson", "numRuns", "concurrency",
         "maxNewTokens", "noRef", "frameworkReproduced", "stopOnFirstBadcase",
         "repeat4gramMax", "nonprintableMax",
@@ -1008,10 +1018,12 @@
           : el.rawPromptFile.value.trim() ? (isAbsoluteLinuxPath(el.rawPromptFile.value.trim()) ? "读取文件" : "标准输入")
           : el.chatTemplateMode.value === "always" ? "套用模型模板" : "原样文本";
         var qdq = mode === "l2" ? el.l2ActivationQuant.value : (el.activationQuantType.value ? "on" : "off");
+        var headOn = !el.lmHeadActivationQuant.disabled && el.lmHeadActivationQuant.value === "on";
         document.getElementById("scopeLabel").textContent = mode === "screening" ? "检查预期类型"
-          : mode === "boundary" ? "Transformers 回放"
+          : mode === "boundary" ? (headOn ? "回放 + LM Head 输入量化" : "Transformers 回放")
           : type === "dspark" ? "Draft 对齐"
           : qdq === "auto" ? "沿用 L1 缓存"
+          : headOn && qdq === "off" ? "权重 + LM Head 输入量化"
           : qdq === "on" ? "权重 + 激活伪量化" : "仅权重";
         if (mode !== "screening") renderDevices(compare, mode);
       }
@@ -1266,6 +1278,11 @@
         setFieldVisibility("quantMethodField", l1Flow || l2Flow);
         setFieldVisibility("l2ActivationQuantField", l2Flow && !dspark);
         setFieldVisibility("activationProfileField", l1Flow && !dspark);
+        el.lmHeadActivationQuant.disabled = dspark || !(l1Flow || boundary);
+        setFieldVisibility("lmHeadActivationQuantField", !el.lmHeadActivationQuant.disabled);
+        document.getElementById("lmHeadHint").textContent = boundary
+          ? "自动时关闭。开启后只模拟 Quant 的 LM Head 输入量化，生成和现场回放均生效。"
+          : "自动跟随 Decoder 设置并匹配输出头描述。可单独开启或关闭，不改变权重反量化。指定 --l1_target_layers 时跳过输出头，不能选开启。";
         var l2ActivationOn = l2Flow && el.l2ActivationQuant.value === "on";
         // L2 may require a nonempty QDQ scheme even when L1 was weight-only.
         // Keep L1's setting intact when returning from the L2 form.
@@ -1733,6 +1750,9 @@
           args.push(line("--model_type", type));
         }
 
+        if (!el.lmHeadActivationQuant.disabled && el.lmHeadActivationQuant.value !== "auto") {
+          args.push(line("--lm_head_activation_quant", el.lmHeadActivationQuant.value));
+        }
         if (mode === "screening") args.push(line("--dtype", el.dtype.value));
         if (mode === "l1" || mode === "full") {
           if (dspark) {

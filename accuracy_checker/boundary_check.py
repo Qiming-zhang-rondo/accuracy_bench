@@ -297,6 +297,7 @@ def _run_transformers_on_path(
     chat_template_mode: str = "auto",
     print_full_output: bool = False,
     sampling_trace_steps: int = 0,
+    lm_head_options: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """在给定 model_path 上跑原生 Transformers generate, 复用 hf_inference_check 加载链。
 
@@ -349,6 +350,7 @@ def _run_transformers_on_path(
             generation_config=framework_gen_config,
             print_full_output=print_full_output,
             sampling_trace_steps=sampling_trace_steps,
+            **(lm_head_options or {}),
         )
     finally:
         try:
@@ -533,6 +535,10 @@ def run_boundary(
     boundary_logits_kl_threshold: float = 0.05,
     boundary_logits_margin_threshold: float = 0.05,
     sampling_trace_steps: int = 0,
+    lm_head_activation_quant: str = "auto",
+    activation_quant_type: str = "AUTO",
+    activation_quant_backend: str = "auto",
+    activation_quant_group_size: int = 128,
 ) -> BoundaryResult:
     """定界主入口 — 区分 WEIGHT / INFERENCE_FRAMEWORK / BOTH / INCONCLUSIVE / INVALID_RUN。
 
@@ -552,6 +558,9 @@ def run_boundary(
     它读取 ``captured_logits_json`` 中的 positions 和现场 logits；input_ids
     可来自响应的 prompt_token_ids，或 ``captured_request_json`` 中已经是
     token-ID 数组的 prompt。Transformers 在完全相同 token 序列上 replay。
+
+    lm_head_activation_quant="on" 在量化模型输出投影前按权重描述执行激活
+    QDQ。Boundary 的 auto/off 保留原有权重反量化流程，ref 不启用此 QDQ。
 
     生效条件:
       - 量化模型 → hf_inference_check 内 NPU 加速反量化路径 (CPU fallback 未回迁)
@@ -574,6 +583,10 @@ def run_boundary(
     from .sampling_trace import validate_trace_steps
     try:
         validate_trace_steps(sampling_trace_steps)
+        if lm_head_activation_quant not in ("auto", "on", "off"):
+            raise ValueError("lm_head_activation_quant must be auto, on or off")
+        if lm_head_activation_quant == "on" and not run_quant and boundary_issue_mode == "reproducible":
+            raise ValueError("lm_head_activation_quant=on requires a quant model run")
     except ValueError as exc:
         return _invalid(str(exc), framework_name, framework_gen_config,
                         framework_bad_reproduced)
@@ -694,13 +707,27 @@ def run_boundary(
     }
     from .model_loader import _read_raw_model_config
     from .text_adapters import generation_uses_cache, text_adapter, NAMES
+    # Both quant paths update this same small evidence record. Reference
+    # execution deliberately receives none of these options.
+    head_options = {}
+    if run_quant or captured is not None:
+        evidence["lm_head"] = {}
+        head_options = dict(
+            lm_head_activation_quant=lm_head_activation_quant,
+            activation_quant_type=activation_quant_type,
+            activation_quant_backend=activation_quant_backend,
+            activation_quant_group_size=activation_quant_group_size,
+            lm_head_evidence=evidence["lm_head"],
+        )
+        if lm_head_activation_quant == "on":
+            limitations.append("激活伪量化仅覆盖 quant 侧 LM Head 输入，未模拟部署侧 decoder 激活量化。")
     adapter = text_adapter(_read_raw_model_config(quant_model_path)) if quant_model_path else None
     if adapter:
         evidence["resident_experts"] = False
         evidence["generation_config"]["use_cache"] = captured is None and generation_uses_cache(adapter)
         evidence["text_adapter"] = adapter
         limitations.append(f"{NAMES[adapter]} 使用独立文本主干，按需读取专家。"
-                           "未模拟部署侧激活量化、KV 缓存量化、多模态或投机解码。")
+                           "未模拟部署侧 decoder 激活量化、KV 缓存量化、多模态或投机解码。")
     if quant_model_path and _read_raw_model_config(quant_model_path).get("model_type") == "iquest_q1":
         evidence["resident_experts"] = False
         limitations.append("IQuest-Q1 使用反量化权重；若部署端启用 A8、C8 或 MTP，"
@@ -734,6 +761,7 @@ def run_boundary(
                 glm_attn_selected_block=glm_attn_selected_block,
                 deepseek_v4_query_block=deepseek_v4_query_block,
                 deepseek_v4_key_block=deepseek_v4_key_block,
+                lm_head_options=head_options,
             )
             comparison, logits_data, summary = _compare_captured_replay(
                 captured, replay, quant_model_path,
@@ -783,7 +811,7 @@ def run_boundary(
         num_runs, concurrency, stop_on_first_badcase, expert_chunk_size,
         prefill_parallel, glm_attn_query_block, glm_attn_selected_block,
         deepseek_v4_query_block, deepseek_v4_key_block,
-        chat_template_mode, print_full_output, sampling_trace_steps)
+        chat_template_mode, print_full_output, sampling_trace_steps, lm_head_options=head_options)
     if invalid_result is not None:
         return invalid_result
 
@@ -904,6 +932,7 @@ def _run_transformers_replay_on_path(
     glm_attn_selected_block: Optional[int] = None,
     deepseek_v4_query_block: Optional[int] = None,
     deepseek_v4_key_block: Optional[int] = None,
+    lm_head_options: Optional[Dict[str, Any]] = None,
 ):
     """Load the quant checkpoint and replay captured ids without generation."""
     from .inference_check import hf_inference_check
@@ -925,6 +954,7 @@ def _run_transformers_replay_on_path(
         replay_input_ids=captured.input_ids,
         replay_positions=captured.token_positions,
         replay_attention_mask=captured.attention_mask,
+        **(lm_head_options or {}),
     )
 
 
@@ -1208,7 +1238,8 @@ def _boundary_run_quant(run_quant: bool, quant_model_path: str, devices: str,
                        deepseek_v4_key_block: Optional[int] = None,
                        chat_template_mode: str = "auto",
                        print_full_output: bool = False,
-                       sampling_trace_steps: int = 0) -> Tuple[Optional[BoundaryResult], Optional[bool]]:
+                       sampling_trace_steps: int = 0,
+                       lm_head_options: Optional[Dict[str, Any]] = None) -> Tuple[Optional[BoundaryResult], Optional[bool]]:
     """transformers(quant) 路径运行; 成功时返回 (None, tq_reproduced),
     失败时返回 (_invalid 结果, None)"""
     if not run_quant:
@@ -1225,7 +1256,8 @@ def _boundary_run_quant(run_quant: bool, quant_model_path: str, devices: str,
             deepseek_v4_query_block=deepseek_v4_query_block,
             deepseek_v4_key_block=deepseek_v4_key_block,
             chat_template_mode=chat_template_mode,
-            print_full_output=print_full_output, sampling_trace_steps=sampling_trace_steps)
+            print_full_output=print_full_output, sampling_trace_steps=sampling_trace_steps,
+            lm_head_options=lm_head_options)
         tq_reproduced, summary = _summarize_transformers_runs(
             qt_outputs, num_runs, concurrency, bad_pattern)
         evidence["transformers_run"]["quant"] = summary
@@ -1365,6 +1397,10 @@ def run_boundary_cli(args):
         chat_template_mode=getattr(args, "chat_template_mode", "auto"),
         boundary_issue_mode=getattr(args, "boundary_issue_mode", "reproducible"),
         sampling_trace_steps=getattr(args, "sampling_trace_steps", 0),
+        lm_head_activation_quant=getattr(args, "lm_head_activation_quant", "auto"),
+        activation_quant_type=getattr(args, "activation_quant_type", "AUTO"),
+        activation_quant_backend=getattr(args, "activation_quant_backend", "auto"),
+        activation_quant_group_size=getattr(args, "activation_quant_group_size", 128),
         captured_logits_json=getattr(args, "captured_logits_json", None),
         captured_request_json=getattr(args, "captured_request_json", None),
         boundary_logits_cos_threshold=getattr(args, "boundary_logits_cos_threshold", 0.99),

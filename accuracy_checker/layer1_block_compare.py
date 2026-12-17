@@ -379,6 +379,7 @@ class ShardedBlockComparator:
         # available).
         logits_max_positions: Optional[int] = None,
         logits_top_k: int = 10,
+        lm_head_activation_quant: str = "auto",
     ):
         self.ref_model_path = ref_model_path
         self.quant_model_path = quant_model_path
@@ -393,8 +394,7 @@ class ShardedBlockComparator:
         self.bad_layer_threshold = bad_layer_threshold
         self.cache_top_k = cache_top_k
         self._cache_entries_this_run = {}
-        import uuid
-        self._cache_run_id = uuid.uuid4().hex
+        self._cache_run_id = None
         self.quant_method = quant_method
         self.l1_target_layers = l1_target_layers  # [5,6,7] 等
         self.compare_mode = compare_mode
@@ -414,6 +414,12 @@ class ShardedBlockComparator:
             model_type=None,
             model_paths=(ref_model_path, quant_model_path),
         )
+        if lm_head_activation_quant not in {"auto", "on", "off"}:
+            raise ValueError("lm_head_activation_quant must be auto, on or off")
+        if l1_target_layers is not None and lm_head_activation_quant == "on":
+            raise ValueError("--l1_target_layers stops before LM Head; remove it to run --lm_head_activation_quant on")
+        self.lm_head_activation_quant = lm_head_activation_quant
+        self._lm_head_info = None
         self.activation_quant = activation_quant
         self.activation_quant_type = _canonical_activation_quant_type(
             activation_quant_type
@@ -728,6 +734,20 @@ class ShardedBlockComparator:
         if not hasattr(self, '_ref_weight_map') or self._ref_weight_map is None:
             self._build_weight_index_and_reader()
 
+        from .lm_head_quant import resolve_lm_head
+        self._lm_head_info = None
+        self._head_topk = None
+        if self.l1_target_layers is None:
+            info = resolve_lm_head(
+                quant_model, self._quant_quant_desc, mode=self.lm_head_activation_quant,
+                enabled=self.activation_quant, requested_type=self.activation_quant_type,
+                reader=self._quant_reader,
+            )
+            if info["weight_type"] != "FLOAT" or self.lm_head_activation_quant != "auto":
+                self._lm_head_info = info
+                logger.info("  [LM Head] %s weight=%s, activation=%s", info["weight_key"],
+                            info["weight_type"], info["activation_type"] or info["reason"])
+
         layers = []
         load_layer_weights_indexed(ref_model, self.ref_model_path, layers, ref_device, self.dtype,
                                    self._ref_weight_map, self._ref_reader,
@@ -1018,7 +1038,7 @@ class ShardedBlockComparator:
                     "[L1 logits] output projection is missing; cannot compute token logits"
                 )
             ref_logits = ref_head(ref_hidden)
-            quant_logits = quant_head(quant_hidden)
+            quant_logits = quant_head(self._head_input(quant_hidden))
             self._validate_logits(ref_logits, "ref")
             self._validate_logits(quant_logits, "quant")
 
@@ -1299,6 +1319,25 @@ class ShardedBlockComparator:
             if hc_head is not None:
                 hc_head.to_empty(device='meta')
 
+    @staticmethod
+    def _cpu_head_bias(model):
+        from .utils import get_lm_head_module
+        bias = getattr(get_lm_head_module(model), "bias", None)
+        return bias.detach().cpu().float() if bias is not None else None
+
+    def _head_input(self, x):
+        info = getattr(self, "_lm_head_info", None)
+        if not info or not info["activation_type"]:
+            return x
+        from .lm_head_quant import apply_lm_head_qdq
+        # Even when the large vocabulary projection runs on CPU, quantize
+        # the selected hidden rows in the model dtype on the target device.
+        return apply_lm_head_qdq(
+            x, info, backend=self.activation_quant_backend,
+            group_size=self.activation_quant_group_size, dtype=self.dtype,
+            device=self.actual_quant_device if x.device.type == "cpu" else x.device,
+        )
+
     def _compute_logits_topk_cpu(
         self,
         ref_model,
@@ -1330,13 +1369,22 @@ class ShardedBlockComparator:
             # lm_head: 取 last token
             ref_last = ref_h[:, -1]
             quant_last = quant_h[:, -1]
-            ref_logits = torch.nn.functional.linear(ref_last, ref_head_w)
-            quant_logits = torch.nn.functional.linear(quant_last, quant_head_w)
+            ref_logits = torch.nn.functional.linear(ref_last, ref_head_w, self._cpu_head_bias(ref_model))
+            quant_logits = torch.nn.functional.linear(
+                self._head_input(quant_last), quant_head_w, self._cpu_head_bias(quant_model))
             self._validate_logits(ref_logits, "ref")
             self._validate_logits(quant_logits, "quant")
 
-            logits_cs = cos_sim(ref_logits, quant_logits, use_cpu=True)
+        self._unload_norm_and_head(ref_model, quant_model)
+        import gc; gc.collect()
+        from .utils import clear_device_cache
+        clear_device_cache()
+        return self._last_token_summary(ref_logits, quant_logits, top_k)
 
+    def _last_token_summary(self, ref_logits, quant_logits, top_k):
+        with torch.no_grad():
+            logits_cs = cos_sim(ref_logits, quant_logits, use_cpu=True)
+            top_k = min(top_k, ref_logits.size(-1), quant_logits.size(-1))
             ref_topk = ref_logits.topk(top_k).indices.tolist()[0]
             quant_topk = quant_logits.topk(top_k).indices.tolist()[0]
             match_count = len(set(ref_topk) & set(quant_topk))
@@ -1347,12 +1395,6 @@ class ShardedBlockComparator:
             ref_ent = -(ref_probs * ref_probs.clamp(min=1e-10).log()).sum().item()
             quant_ent = -(quant_probs * quant_probs.clamp(min=1e-10).log()).sum().item()
             kl_div = (quant_probs * (quant_probs.clamp(min=1e-10).log() - ref_probs.clamp(min=1e-10).log())).sum().item()
-
-        self._unload_norm_and_head(ref_model, quant_model)
-
-        import gc; gc.collect()
-        from .utils import clear_device_cache
-        clear_device_cache()
 
         # Decode token IDs to actual tokens if tokenizer is available
         ref_tokens_decoded = None
@@ -1426,7 +1468,8 @@ class ShardedBlockComparator:
 
     def _compute_logits_np(self, ref_hidden_states, quant_hidden_states,
                            ref_norm_mod, quant_norm_mod,
-                           ref_head_w, quant_head_w, max_positions):
+                           ref_head_w, quant_head_w, max_positions,
+                           ref_bias=None, quant_bias=None):
         """norm → slice selected positions → lm_head → [N, vocab] fp32 CPU.
 
         ``max_positions=None`` captures all positions up to the short-prompt
@@ -1452,10 +1495,22 @@ class ShardedBlockComparator:
             ref_h_last = ref_h[:, -N:, :].contiguous()
             quant_h_last = quant_h[:, -N:, :].contiguous()
             del ref_h, quant_h
-            ref_logits_full = torch.nn.functional.linear(ref_h_last, ref_head_w)
-            quant_logits_full = torch.nn.functional.linear(quant_h_last, quant_head_w)
+            ref_logits_full = torch.nn.functional.linear(ref_h_last, ref_head_w, ref_bias)
+            quant_logits_full = torch.nn.functional.linear(self._head_input(quant_h_last), quant_head_w, quant_bias)
             self._validate_logits(ref_logits_full, "ref")
             self._validate_logits(quant_logits_full, "quant")
+            info = getattr(self, "_lm_head_info", None)
+            if info and info["weight_type"] != "FLOAT":
+                from .lm_head_quant import probe_lm_head
+                info["probe"] = probe_lm_head(
+                    quant_h_last, ref_head_w, quant_head_w, ref_logits_full, quant_logits_full,
+                    first_position=seq_len - N, activation_applied=info["activation_applied"],
+                    rotated=self.R is not None, ref_bias=ref_bias, quant_bias=quant_bias,
+                )
+                # Reuse the exact last row shown in the logits report. Do not
+                # load both heads a second time or run QDQ twice for top-k.
+                self._head_topk = self._last_token_summary(
+                    ref_logits_full[:, -1], quant_logits_full[:, -1], self.logits_top_k)
             ref_logits_np = ref_logits_full.squeeze(0).to(torch.float32).contiguous()
             quant_logits_np = quant_logits_full.squeeze(0).to(torch.float32).contiguous()
             del ref_h_last, quant_h_last, ref_logits_full, quant_logits_full
@@ -1518,7 +1573,8 @@ class ShardedBlockComparator:
             ref_logits_np, quant_logits_np, N = self._compute_logits_np(
                 ref_hidden_states, quant_hidden_states,
                 ref_norm_mod, quant_norm_mod,
-                ref_head_w, quant_head_w, max_positions)
+                ref_head_w, quant_head_w, max_positions,
+                self._cpu_head_bias(ref_model), self._cpu_head_bias(quant_model))
             # These rows are teacher-forced next-token predictions for the
             # last N prompt positions.  Preserve their absolute prompt token
             # indices so HTML does not mistake the first captured row for
@@ -2158,7 +2214,13 @@ class ShardedBlockComparator:
                 "operator scope cannot be inferred safely without descriptors"
             )
         quant_desc = normalize_quant_desc_keys(raw_quant_desc, model)
-        if not any(
+        head = getattr(self, "_lm_head_info", None)
+        # A static output head can be the only quantized operator. Allow
+        # the explicit off control on the same checkpoint as the on run.
+        head_match = head and (head["activation_type"] or (
+            head["mode"] == "off" and head["weight_type"] == "W8A8"
+            and self.activation_quant_type in ("AUTO", "W8A8")))
+        if not head_match and not any(
             _activation_quant_for_weight(value, self.activation_quant_type)
             is not None
             for value in quant_desc.values()
@@ -3755,12 +3817,14 @@ class ShardedBlockComparator:
             for layer_idx, paths in self._cache_entries_this_run.items()
             if all(path and os.path.exists(path) for path in paths)
         )
+        report = self._finish_logits(ref_model, quant_model, ref_hidden_states, quant_hidden_states,
+                                     all_results, use_cpu_topk)
         manifest_path = save_latest_l1_cache_manifest(
             self.ref_model_path,
             self.quant_model_path,
             self._prompt_text,
             self.quant_method,
-            current_cache_layers,
+            current_cache_layers, run_id=self._cache_run_id, lm_head=report.lm_head,
         )
         if self.verbose:
             logger.info(
@@ -3768,6 +3832,10 @@ class ShardedBlockComparator:
                 current_cache_layers,
                 os.path.basename(manifest_path),
             )
+        return report
+
+    def _finish_logits(self, ref_model, quant_model, ref_hidden_states, quant_hidden_states,
+                       all_results, use_cpu_topk):
         report = BlockCompareReport()
         report.quant_method = self.quant_method
         report.activation_quant_enabled = bool(self.activation_quant)
@@ -3792,10 +3860,19 @@ class ShardedBlockComparator:
                 "final hidden states are unavailable for logits capture"
             )
             return report
+        info = self._lm_head_info
+        shared_head = (info and info["weight_type"] != "FLOAT"
+                       and self.collect_full_logits and self.tokenizer is not None)
         if self.verbose:
-            logger.info(f"\n[Sharded L1] 计算 top-k token 对齐{' (CPU)' if use_cpu_topk else ''}...")
+            logger.info(f"\n[Sharded L1] 计算 top-k token 对齐{' (CPU)' if use_cpu_topk or shared_head else ''}...")
         try:
-            if use_cpu_topk:
+            if shared_head:
+                report.logits_data = self._collect_full_logits(
+                    ref_model, quant_model, ref_hidden_states, quant_hidden_states)
+                report.topk_result = self._head_topk
+                if report.logits_data is None:
+                    report.logits_error = self._last_logits_error or "not collected"
+            elif use_cpu_topk:
                 report.topk_result = self._compute_logits_topk_cpu(
                     ref_model, quant_model, ref_hidden_states, quant_hidden_states,
                     top_k=self.logits_top_k)
@@ -3805,11 +3882,17 @@ class ShardedBlockComparator:
                     self.actual_ref_device, self.actual_quant_device,
                     top_k=self.logits_top_k,
                 )
-            if self.verbose:
+            if self.verbose and report.topk_result is not None:
                 logger.info(report.topk_result)
         except Exception as e:
-            if self.verbose:
-                logger.warning(f"top-k 对齐检查失败: {e}")
+            if info and info["activation_type"]:
+                raise
+            logger.warning(f"top-k 对齐检查失败: {e}")
+        if info and info["activation_type"] and not info["activation_applied"]:
+            raise RuntimeError(f"LM Head QDQ 未执行: {report.logits_error or 'missing projection'}")
+        report.lm_head = info
+        if shared_head:
+            return report
         try:
             report.logits_data = self._collect_full_logits(
                 ref_model, quant_model, ref_hidden_states, quant_hidden_states)
@@ -3858,6 +3941,10 @@ class ShardedBlockComparator:
         )
         self.activation_profile = activation_profile
         self._input_ids = input_ids.detach().cpu()
+        # A comparator may be reused for repeated prompts. Never pair a stale
+        # layer cache from a previous forward with this run's head experiment.
+        import uuid
+        self._cache_run_id = uuid.uuid4().hex
         self._cache_entries_this_run = {}
         if self.compare_mode == "grouped_dual":
             return self._compare_grouped_dual(input_ids, layers_per_shard=layers_per_shard, **kwargs)

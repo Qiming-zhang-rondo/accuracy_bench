@@ -82,7 +82,7 @@ def _latest_manifest_path(ref_model_path, quant_model_path, prompt, quant_mode):
 
 
 def save_latest_l1_cache_manifest(ref_model_path, quant_model_path, prompt,
-                                  quant_mode, layers):
+                                  quant_mode, layers, *, run_id=None, lm_head=None):
     """Publish the cache layers produced by the latest successful L1 run."""
     cache_dir = get_cache_dir()
     os.makedirs(cache_dir, exist_ok=True)
@@ -98,6 +98,12 @@ def save_latest_l1_cache_manifest(ref_model_path, quant_model_path, prompt,
         "quant_mode": quant_mode,
         "layers": sorted({int(layer) for layer in layers}),
     }
+    # The output projection is downstream of every cached decoder input.
+    # Keep only its small, measured summary, never another copy of the logits.
+    if run_id:
+        payload["run_id"] = run_id
+        if lm_head and lm_head.get("probe"):
+            payload["lm_head"] = lm_head
     tmp_path = f"{path}.tmp.{os.getpid()}"
     with open(tmp_path, "w", encoding="utf-8") as handle:
         json.dump(payload, handle, ensure_ascii=False, indent=2)
@@ -108,16 +114,7 @@ def save_latest_l1_cache_manifest(ref_model_path, quant_model_path, prompt,
 def load_latest_l1_cache_manifest(ref_model_path, quant_model_path, prompt,
                                   quant_mode):
     """Return the latest L1 layer set, or None for legacy/no manifest."""
-    path = _latest_manifest_path(
-        ref_model_path, quant_model_path, prompt, quant_mode
-    )
-    try:
-        with open(path, encoding="utf-8") as handle:
-            payload = json.load(handle)
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError, TypeError):
-        return None
+    payload = _read_manifest(ref_model_path, quant_model_path, prompt, quant_mode)
     layers = payload.get("layers")
     if not isinstance(layers, list):
         return None
@@ -125,6 +122,28 @@ def load_latest_l1_cache_manifest(ref_model_path, quant_model_path, prompt,
         return sorted({int(layer) for layer in layers})
     except (TypeError, ValueError):
         return None
+
+
+def _read_manifest(ref_model_path, quant_model_path, prompt, quant_mode):
+    path = _latest_manifest_path(ref_model_path, quant_model_path, prompt, quant_mode)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError, TypeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def cached_lm_head(ref_model_path, quant_model_path, prompt, quant_mode, results):
+    """Attach an L1 head experiment only to decoder replays from that exact run."""
+    payload = _read_manifest(ref_model_path, quant_model_path, prompt, quant_mode)
+    head, run = payload.get("lm_head"), payload.get("run_id")
+    if not run or not isinstance(head, dict) or not results:
+        return None
+    if any(row.get("cache_run_id") != run or row.get("layer_idx") not in payload.get("layers", [])
+           for row in results):
+        return None
+    return dict(head, source="l1_cache", run_id=run)
 
 
 def save_cache(model_path, prompt, seqlen, target_layer, side, quant_mode,

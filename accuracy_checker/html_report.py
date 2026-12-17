@@ -713,6 +713,7 @@ function axisLabels(){/*placeholder*/}
 // ====================================================================
 function renderScopeBanner(o){
   const scope=o.comparison_scope||"unknown";
+  const head=R.model_evidence?.execution?.lm_head;
   const hasL1=(R.l1_layers||[]).length>0;
   const hasL2=(R.l2_results||[]).length>0;
   let cls="unknown",title="对比口径未记录",copy="这是历史报告或外部构造报告，无法确认运行时是否启用了 Activation QDQ。不要把它自动解释为仅权重对比。";
@@ -733,6 +734,11 @@ function renderScopeBanner(o){
   if(o.activation_quant_enabled===true&&o.activation_quant_group_size!=null)tags.push('<span class="pill muted">GROUP · '+esc(o.activation_quant_group_size)+'</span>');
   let l2Note="";
   if(hasL2)l2Note='<div class="scope-note"><b>L2 口径独立</b> · 子图回放的激活量化取决于本次 L2 设置和算子支持。请核对缓存与当前回放配置。</div>';
+  if(head&&cls!=="unknown"){
+    title="Decoder · "+title;
+    copy="以下口径仅适用于 Decoder 层。"+copy;
+    if(typeof head.activation_applied==="boolean")tags.push('<span class="pill muted">LM HEAD QDQ '+(head.activation_applied?'ON':'OFF')+'</span>');
+  }
   const prefix=hasL1?"L1 COMPARISON SCOPE":"DIAGNOSTIC SCOPE";
   return '<div class="scope-banner '+cls+'"><div class="scope-kicker">'+prefix+'</div><div class="scope-title">'+title+'</div>'+
     '<div class="scope-copy">'+copy+'</div><div class="scope-meta">'+tags.join("")+'</div>'+l2Note+'</div>';
